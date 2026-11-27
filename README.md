@@ -78,6 +78,10 @@ When you press `w`, chosts:
 If your user cannot write the file, steps 2 and 3 are run through `sudo`, which
 may ask for your password. chosts never sees or stores it.
 
+For safety, `sudo` is not used when the folder that holds the file can be
+written by other users, and the backup is never written through a symbolic
+link. Neither applies to a normal `/etc/hosts`.
+
 ### What counts as an entry
 
 - `ADDRESS name [name...]` is an enabled entry. The address can be IPv4 or

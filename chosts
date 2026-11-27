@@ -666,9 +666,10 @@ disk_unchanged() {
 # place with 'cp', which keeps its owner and permissions. sudo is used only
 # when the user cannot write the file (or its backup), and only for those two
 # copies: the paths are passed as arguments, never pasted into a command line.
+# sudo is refused when the folder of the file can be written by other users.
 write_file() {
   local -i i n=$PENDING need_sudo=0 rc
-  local tmp err dir
+  local tmp err dir perms
   if (( PENDING == 0 )); then set_msg "nothing to write"; return 0; fi
   if ! disk_unchanged; then
     set_msg "not written: the file changed on disk since it was loaded. Press r to reload (pending changes will be lost)"
@@ -687,9 +688,28 @@ write_file() {
     [[ -w "$BACKUP" || ( ! -e "$BACKUP" && -w "$dir" ) ]] || need_sudo=1
   fi
 
+  # The backup is written next to the file. A symbolic link in its place
+  # would redirect that write to another file (CWE-59): it is never followed.
+  if [[ -L "$BACKUP" ]]; then
+    rm -f "$tmp" 2>/dev/null
+    set_msg "write FAILED: ${BACKUP##*/} is a symbolic link. Remove it and try again."
+    return 0
+  fi
+
   if (( need_sudo )); then
     if ! command -v sudo >/dev/null 2>&1; then
-      set_msg "write FAILED: ${HOSTS} is not writable and 'sudo' was not found"
+      rm -f "$tmp" 2>/dev/null
+      set_msg "write FAILED: the file is not writable and 'sudo' was not found"
+      return 0
+    fi
+    # Root must not write in a folder that other users can write: they could
+    # swap the file or its backup for a link at any moment. 'ls -ldL' gives
+    # the permissions of the folder itself, also when it is reached through a
+    # link (/etc on macOS); characters 6 and 9 are the group and others 'w'.
+    perms=$(ls -ldL "$dir" 2>/dev/null); perms=${perms%% *}
+    if (( ${#perms} < 10 )) || [[ "${perms:5:1}" == w || "${perms:8:1}" == w ]]; then
+      rm -f "$tmp" 2>/dev/null
+      set_msg "write FAILED: sudo is not used in a folder that other users can write"
       return 0
     fi
     term_restore
@@ -697,7 +717,11 @@ write_file() {
     printf '%s\n' "${BOLD}chosts${RESET} — writing ${n} change(s) to ${HOSTS}" \
                   "Administrator rights are needed: sudo may ask for your password." ""
     trap ':' INT                    # Ctrl-C cancels sudo, not chosts
-    sudo sh -c 'cp -p "$1" "$2" && cp "$3" "$1"' chosts "$HOSTS" "$BACKUP" "$tmp"
+    # The old backup is removed and the new one is created with noclobber
+    # (set -C), which refuses to write through anything already there; cp -p
+    # then gives it the content, permissions and date of the file.
+    sudo sh -c 'rm -f "$2" && ( set -C; umask 077; : > "$2" ) && cp -p "$1" "$2" && cp "$3" "$1"' \
+      chosts "$HOSTS" "$BACKUP" "$tmp"
     rc=$?
     trap 'exit 130' INT
     term_raw
