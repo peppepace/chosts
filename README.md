@@ -80,8 +80,9 @@ may ask for your password. chosts never sees or stores it.
 
 For safety, `sudo` is used only when nobody else could redirect the write: the
 file must be a regular file, not a symbolic link, and its folder and every
-folder above it must belong to root or to you and not be writable by group or
-others. The backup is never written through a symbolic link. A normal
+folder above it must belong to root or to you, not be writable by group or
+others and have no access control list. The backup is never written through a
+symbolic link. A normal
 `/etc/hosts` meets all of this; a hosts file kept in a shared folder does not,
 and chosts refuses to write it with `sudo`.
 

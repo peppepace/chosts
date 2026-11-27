@@ -665,13 +665,15 @@ disk_unchanged() {
 # whatever it finds, so the path must be one that nobody else can rearrange
 # (CWE-59, CWE-367): the file is a regular file and not a link, and its folder
 # and every folder above it, up to /, belong to root or to the current user
-# and cannot be written by group or others. The folder is resolved to its
+# and cannot be written by group or others, nor carry an access control list
+# (which could grant the same thing unseen). The folder is resolved to its
 # physical path first, so links along the way are checked as what they point
 # to. A normal /etc/hosts passes; a file in a shared folder does not.
 # $1 = folder of the file. On success R_PHYS is the physical path of the file;
 # otherwise R_WHY says what is wrong.
 sudo_path_ok() {
   local d out perms uid
+  local -i acl
   local -a f=()
   R_WHY=""; R_PHYS=""
   if [[ -L "$HOSTS" || ! -f "$HOSTS" ]]; then
@@ -692,6 +694,22 @@ sudo_path_ok() {
     if (( ${#perms} < 10 )) || [[ "${perms:0:1}" != d || "${perms:5:1}" == w || "${perms:8:1}" == w ]] \
        || [[ "$uid" != 0 && "$uid" != "$EUID" ]]; then
       R_WHY="the folder ${d} can be changed by other users"
+      return 1
+    fi
+    # An access control list can grant write access that the permission bits
+    # do not show. Rather than interpret the list, any folder that has one is
+    # refused. ls marks it with a '+' after the permissions; on macOS that
+    # mark is hidden when the folder also has extended attributes ('@'), so
+    # there the list is asked for with 'ls -lde', which prints one more line
+    # per entry.
+    acl=0
+    [[ "${perms:10:1}" == "+" ]] && acl=1
+    if [[ "$OSTYPE" == darwin* ]]; then
+      out=$(ls -lde -- "$d" 2>/dev/null) || out=""
+      [[ -z "$out" || "$out" == *"$NL"* ]] && acl=1
+    fi
+    if (( acl )); then
+      R_WHY="the folder ${d} has an access control list"
       return 1
     fi
     [[ "$d" == "/" ]] && break
