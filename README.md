@@ -1,11 +1,11 @@
 # chosts
 
 An interactive switchboard for the system hosts file: enable and disable its
-entries from the terminal, htop style. It is a single bash script, runs on
+entries, and add new ones, from the terminal, htop style. It is a single bash script, runs on
 Linux and macOS, and works with the stock macOS bash (3.2) with no extra
 packages.
 
-![chosts listing the entries of the hosts file, grouped, with one pending change](docs/screenshot.png)
+![chosts listing the entries of the hosts file, grouped, with one entry disabled and one added, both pending](docs/screenshot.png)
 
 ## Why
 
@@ -17,8 +17,9 @@ into: move to the entry, press `Space`, press `w`.
 - **A single bash file, nothing to install.** Copy it and run it. All it needs
   is bash 3.2 and the tools already on the system.
 - **It only comments and uncomments.** Disabling an entry puts a `#` in front
-  of the line; enabling it removes it. Every other line of the file is written
-  back byte for byte.
+  of the line; enabling it removes it. You can also add a new entry. Every
+  other line of the file is written back byte for byte, and nothing is ever
+  deleted.
 - **Nothing is written by accident.** Changes are staged and reach the disk
   only when you press `w`. The previous version of the file is kept as a backup.
 - **No root shell.** chosts runs as your user and calls `sudo` only for the
@@ -53,6 +54,8 @@ CHOSTS_FILE=/path/to/hosts chosts      # edits another file
 | `PgUp` `PgDn` | Page up / down |
 | `g` `G` / `Home` `End` | Top / bottom of the list |
 | `Space` / `Enter` | Enable / disable the entry; on a group row, the whole group |
+| `a` | Add a new entry after the selected one |
+| `d` | Remove an entry added in this session and not written yet |
 | `w` | Write the pending changes to the file |
 | `u` | Undo all the pending changes |
 | `/` | Filter by name, address or comment (`Enter` applies, `ESC` clears) |
@@ -85,6 +88,24 @@ others and have no access control list. The backup is never written through a
 symbolic link. A normal
 `/etc/hosts` meets all of this; a hosts file kept in a shared folder does not,
 and chosts refuses to write it with `sudo`.
+
+### Adding an entry
+
+Press `a` and type the entry as you would write it in the file:
+
+```
+127.0.0.1 app.test api.app.test   # optional comment
+```
+
+`Enter` adds it right after the selected entry, so it joins the same group; on
+a group row it goes at the end of that group. The address must be a valid IPv4
+or IPv6 address and each name may contain letters, digits, `.`, `-` and `_`;
+anything else is refused and the text stays there to be corrected.
+
+A new entry is staged like a toggle: it is marked with `+` and is written only
+when you press `w`. Until then `d` removes it and `u` discards it together with
+the other pending changes. Entries that are already in the file cannot be
+removed from chosts: disable them instead.
 
 ### What counts as an entry
 

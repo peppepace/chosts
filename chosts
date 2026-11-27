@@ -7,8 +7,9 @@
 # Written with the assistance of Claude (Anthropic).
 #
 # An entry is a line "ADDRESS name [name...]". Disabling it comments the line
-# out ("# ADDRESS name"); enabling it removes the comment. Nothing else in the
-# file is touched: every other line is written back byte for byte.
+# out ("# ADDRESS name"); enabling it removes the comment. New entries can be
+# added. Nothing else in the file is touched: every other line is written back
+# byte for byte.
 #
 # Changes are staged: toggling an entry only marks it as pending, and nothing
 # reaches the disk until you press w. Before writing, the current file is
@@ -24,6 +25,8 @@
 #   ↑/↓ or k/j   navigation        g / G    top / bottom of the list
 #   PgUp/PgDn    page              ? or h   help
 #   Space/Enter  toggle the entry, or the whole group on a group row
+#   a            add a new entry after the selected one (staged, like a toggle)
+#   d            remove an entry added in this session and not written yet
 #   w            write the pending changes to the file
 #   u            undo all the pending changes
 #   /            filter by name, address or comment (Enter applies, ESC clears)
@@ -81,6 +84,7 @@ declare -a ON=()                   # entries: 1 = enabled now (differs from ORIG
 declare -a BODY=()                 # entries: the line without the leading '#'
 declare -a IP=() NAMES=() CMT=()   # entries: address, names, trailing comment (for display)
 declare -a PROT=()                 # entries: 1 = system entry (localhost and the like)
+declare -a ADDED=()                # 1 = line added in this session, not on disk yet
 declare -a BLOCK=()                # entries: number of the group they belong to
 declare -a BLK_TITLE=() BLK_N=() BLK_ON=()   # per group: title, entries, enabled entries
 
@@ -93,6 +97,8 @@ declare -i NTOTAL=0 NON=0 PENDING=0 MAXIP=7 MAXNAMES=9 HAVE_CMT=0
 
 FILTER=""                          # substring searched in names, addresses, comments, titles
 declare -i FILTER_EDIT=0           # 1 = the filter is being typed
+ADD_TEXT=""                        # the new entry being typed
+declare -i ADD_EDIT=0              # 1 = a new entry is being typed
 declare -a PREV_FRAME=()           # lines of the last frame drawn (see draw)
 declare -i PREV_ROWS=0 PREV_COLS=0
 declare -i NEED_REDRAW=1 ALT_SCREEN=0
@@ -119,7 +125,7 @@ printf -v SPACES '%*s' 400 ''
 
 # Footer entries, in priority order: (key label)... On narrow terminals only
 # the first ones that fit on the line are shown.
-declare -a FOOT_ITEMS=('?' Help q Quit Space Toggle w Write u Undo / Filter r Reload)
+declare -a FOOT_ITEMS=('?' Help q Quit Space Toggle a Add w Write u Undo / Filter r Reload)
 
 # An address is a dotted quad, or hexadecimal groups with at least two colons
 # and an optional zone (fe80::1%lo0). A name is made of letters, digits, '_',
@@ -280,7 +286,7 @@ build_blocks() {
 load_file() {
   local line
   local -i i
-  FLINES=(); KIND=(); ORIG=(); ON=(); BODY=(); IP=(); NAMES=(); CMT=(); PROT=(); BLOCK=()
+  FLINES=(); KIND=(); ORIG=(); ON=(); BODY=(); IP=(); NAMES=(); CMT=(); PROT=(); BLOCK=(); ADDED=()
   [[ -f "$HOSTS" && -r "$HOSTS" ]] || return 1
   # '|| [[ -n ... ]]': the last line counts even without a final newline.
   while IFS= read -r line || [[ -n "$line" ]]; do
@@ -288,19 +294,43 @@ load_file() {
   done < "$HOSTS"
   for (( i=0; i<${#FLINES[@]}; i++ )); do
     parse_line "$i"
+    ADDED[i]=0
   done
   build_blocks
   return 0
 }
 
+# Parses the lines again after FLINES, ADDED and ON have been changed together
+# (a line added or removed), keeping the enabled/disabled state of every entry.
+reparse() {
+  local -a keep=("${ON[@]}")
+  local -i i
+  KIND=(); ORIG=(); ON=(); BODY=(); IP=(); NAMES=(); CMT=(); PROT=(); BLOCK=()
+  for (( i=0; i<${#FLINES[@]}; i++ )); do
+    parse_line "$i"
+    [[ "${KIND[i]}" == e ]] && ON[i]=${keep[i]:-1}
+  done
+  build_blocks
+}
+
 # The line to write for line $1, in R_LINE. A line whose state did not change
 # is returned exactly as it was read. A changed entry is its body, with or
 # without a leading "# "; a carriage return at the end of the line is kept.
+# A line added in this session is written the same way.
 render_line() {
   local -i i=$1
-  if [[ "${KIND[i]}" != e ]] || (( ON[i] == ORIG[i] )); then
+  if [[ "${KIND[i]}" != e ]]; then
     R_LINE=${FLINES[i]}
-    return
+    return 0
+  fi
+  if (( ADDED[i] )); then
+    # a new line: written as typed, or commented if it was disabled meanwhile
+    if (( ON[i] )); then R_LINE=${BODY[i]}; else R_LINE="# ${BODY[i]}"; fi
+    return 0
+  fi
+  if (( ON[i] == ORIG[i] )); then
+    R_LINE=${FLINES[i]}
+    return 0
   fi
   if (( ON[i] )); then R_LINE=${BODY[i]}; else R_LINE="# ${BODY[i]}"; fi
   [[ "${FLINES[i]}" == *"$CR" ]] && R_LINE+=$CR
@@ -323,7 +353,7 @@ build_view() {
       NON+=1
       BLK_ON[b]=$(( ${BLK_ON[b]:-0} + 1 ))
     fi
-    (( ON[i] != ORIG[i] )) && PENDING+=1
+    (( ADDED[i] || ON[i] != ORIG[i] )) && PENDING+=1
     if [[ -n "$FILTER" ]]; then
       # case-insensitive comparison
       shopt -s nocasematch
@@ -378,6 +408,14 @@ footer() {
   local -i cols=$1 used=0 need i
   local k l
   R_FOOT=""
+  if (( ADD_EDIT )); then
+    # the end of the text stays visible when it is longer than the line
+    need=$(( cols - 39 )); (( need < 1 )) && need=1
+    k=$ADD_TEXT
+    (( ${#k} > need )) && k=${k:${#k}-need}
+    R_FOOT="${BOLD} New entry: ${RESET}${k}${BG_CYAN} ${RESET}  ${DIM}Enter: add   ESC: cancel${RESET}"
+    return
+  fi
   if (( FILTER_EDIT )); then
     need=$(( cols - 38 )); (( need < 1 )) && need=1
     R_FOOT="${BOLD} Filter: ${RESET}${FILTER:0:need}${BG_CYAN} ${RESET}  ${DIM}Enter: apply   ESC: cancel${RESET}"
@@ -431,7 +469,10 @@ draw() {
     L+=("${FG_YELLOW}${BOLD} ${MSG:0:cols-2}${RESET}${CLR_EOL}")
   else
     MSG=""
-    if (( PENDING > 0 )); then
+    if (( ADD_EDIT )); then
+      text=" Type: ADDRESS name [name...] [# comment]      e.g.  127.0.0.1 app.test api.app.test"
+      L+=("${DIM}${text:0:cols-1}${RESET}${CLR_EOL}")
+    elif (( PENDING > 0 )); then
       text=" * ${PENDING} pending change"; (( PENDING > 1 )) && text+="s"
       text+=" — not written yet.  w: write   u: undo"
       L+=("${FG_YELLOW}${BOLD}${text:0:cols-1}${RESET}${CLR_EOL}")
@@ -490,9 +531,10 @@ draw() {
       continue
     fi
 
-    (( ON[li] != ORIG[li] )) && pend=1 || pend=0
+    (( ADDED[li] || ON[li] != ORIG[li] )) && pend=1 || pend=0
     if (( ON[li] )); then st="on"; else st="off"; fi
-    if (( pend )); then mark="*"; else mark=" "; fi
+    # '*' = toggled, '+' = added in this session; both wait for w
+    if (( ADDED[li] )); then mark="+"; elif (( pend )); then mark="*"; else mark=" "; fi
     note=${CMT[li]}
     (( PROT[li] )) && note="system${note:+ · ${note}}"
 
@@ -573,6 +615,8 @@ show_help() {
     "${b} Entries${r}" \
     "   Space  Enter    enable / disable the entry (staged: marked with *)" \
     "                   on a group row: enable / disable all its entries" \
+    "   a               add a new entry after the selected one (staged: marked with +)" \
+    "   d               remove an entry added in this session, before it is written" \
     "   w               write the pending changes to the file" \
     "   u               undo all the pending changes" \
     "" \
@@ -626,13 +670,83 @@ toggle_selected() {
 
 undo_all() {
   local -i i
+  local -a nf=() no=() na=()
   if (( PENDING == 0 )); then set_msg "no pending changes"; return 0; fi
   confirm "Undo ${PENDING} pending change(s)?" || return 0
+  # added lines are dropped, every other entry goes back to its state on disk
   for (( i=0; i<${#FLINES[@]}; i++ )); do
-    [[ "${KIND[i]}" == e ]] && ON[i]=${ORIG[i]}
+    (( ADDED[i] )) && continue
+    nf+=("${FLINES[i]}"); no+=("${ORIG[i]}"); na+=(0)
   done
+  FLINES=("${nf[@]}"); ON=("${no[@]}"); ADDED=("${na[@]}")
+  reparse
   build_view
   set_msg "pending changes undone"
+}
+
+# Adds the entry typed in ADD_TEXT: after the selected entry, or at the end of
+# the selected group, so that it joins that group; at the end of the file if
+# the list is empty. The line is staged like any other change. False (with a
+# message) if the text is not "ADDRESS name [name...] [# comment]".
+add_entry() {
+  local text=$ADD_TEXT main cmt="" t line
+  local -a tok=()
+  local -i p=${#FLINES[@]} i li
+  main=${text%%#*}
+  [[ "$text" == *#* ]] && cmt=${text#*#}
+  set -f; tok=($main); set +f
+  if (( ${#tok[@]} < 2 )); then
+    set_msg "not added: type an address followed by at least one name"; return 1
+  fi
+  if ! is_ip "${tok[0]}"; then
+    set_msg "not added: '${tok[0]}' is not a valid IPv4 or IPv6 address"; return 1
+  fi
+  for t in "${tok[@]:1}"; do
+    if ! [[ "$t" =~ $RE_NAME ]]; then
+      set_msg "not added: '${t}' is not a valid host name"; return 1
+    fi
+  done
+  line="${tok[0]}${TAB}${tok[*]:1}"
+  cmt=${cmt#"${cmt%%[![:space:]]*}"}; cmt=${cmt%"${cmt##*[![:space:]]}"}
+  [[ -n "$cmt" ]] && line+="  # ${cmt}"
+
+  if (( COUNT > 0 )); then
+    li=${VIDX[SELECTED]}
+    if [[ "${VKIND[SELECTED]}" == e ]]; then
+      p=$(( li + 1 ))
+    else
+      for (( i=0; i<${#FLINES[@]}; i++ )); do
+        [[ "${KIND[i]}" == e ]] && (( BLOCK[i] == li )) && p=$(( i + 1 ))
+      done
+    fi
+  fi
+  FLINES=("${FLINES[@]:0:p}" "$line" "${FLINES[@]:p}")
+  ADDED=("${ADDED[@]:0:p}" 1 "${ADDED[@]:p}")
+  ON=("${ON[@]:0:p}" 1 "${ON[@]:p}")
+  reparse
+  FILTER=""                     # the new entry must be visible
+  CUR_KEY="e${p}"
+  build_view
+  set_msg "added ${tok[*]:1} — not written yet, press w"
+  return 0
+}
+
+# Removes the selected entry, but only if it was added in this session and is
+# not on disk yet. Entries already in the file are never deleted: disable them.
+remove_added() {
+  (( COUNT == 0 )) && return 0
+  local -i p=${VIDX[SELECTED]}
+  if [[ "${VKIND[SELECTED]}" != e ]] || (( ! ADDED[p] )); then
+    set_msg "only entries added in this session (marked +) can be removed: disable this one instead"
+    return 0
+  fi
+  FLINES=("${FLINES[@]:0:p}" "${FLINES[@]:p+1}")
+  ADDED=("${ADDED[@]:0:p}" "${ADDED[@]:p+1}")
+  ON=("${ON[@]:0:p}" "${ON[@]:p+1}")
+  reparse
+  CUR_KEY=""
+  build_view
+  set_msg "new entry removed"
 }
 
 reload() {
@@ -648,17 +762,20 @@ reload() {
   fi
 }
 
-# True if the file on disk is still the one that was loaded.
+# True if the file on disk is still the one that was loaded (the lines added
+# in this session are not on disk yet, so they are skipped).
 disk_unchanged() {
   local line
-  local -i n=0
+  local -i i=0 total=${#FLINES[@]}
   [[ -f "$HOSTS" && -r "$HOSTS" ]] || return 1
   while IFS= read -r line || [[ -n "$line" ]]; do
-    (( n < ${#FLINES[@]} )) || return 1
-    [[ "$line" == "${FLINES[n]}" ]] || return 1
-    n+=1
+    while (( i < total && ADDED[i] )); do i+=1; done
+    (( i < total )) || return 1
+    [[ "$line" == "${FLINES[i]}" ]] || return 1
+    i+=1
   done < "$HOSTS"
-  (( n == ${#FLINES[@]} ))
+  while (( i < total && ADDED[i] )); do i+=1; done
+  (( i == total ))
 }
 
 # Decides whether root may write the file. Root follows links and replaces
@@ -852,8 +969,11 @@ while true; do
   if [[ "$key" == "$ESC" ]]; then
     read_seq
     if [[ -z "$seq" ]]; then
-      # lone ESC: cancel typing and clear the filter
-      if (( FILTER_EDIT )) || [[ -n "$FILTER" ]]; then
+      # lone ESC: cancel typing a new entry; otherwise cancel typing and clear the filter
+      if (( ADD_EDIT )); then
+        ADD_EDIT=0; ADD_TEXT=""; MSG=""
+        draw
+      elif (( FILTER_EDIT )) || [[ -n "$FILTER" ]]; then
         FILTER=""; FILTER_EDIT=0
         build_view; draw
       fi
@@ -873,6 +993,17 @@ while true; do
       seq=${seq#*"$ESC"}
     done
     draw
+    continue
+  fi
+
+  # Typing a new entry: Enter adds it if it is valid, otherwise the text stays
+  # there to be corrected.
+  if (( ADD_EDIT )); then
+    case "$key" in
+      '')            if add_entry; then ADD_EDIT=0; ADD_TEXT=""; fi ;;    # Enter
+      $'\177'|$'\b') ADD_TEXT=${ADD_TEXT%?}; MSG=""; draw ;;
+      [[:print:]])   (( ${#ADD_TEXT} < 200 )) && ADD_TEXT+=$key; MSG=""; draw ;;
+    esac
     continue
   fi
 
@@ -898,6 +1029,8 @@ while true; do
     g) move_to 0; draw ;;
     G) move_to $(( COUNT - 1 )); draw ;;
     ' '|'') toggle_selected; (( NEED_REDRAW )) || draw ;;
+    a) ADD_EDIT=1; ADD_TEXT=""; MSG=""; draw ;;
+    d) remove_added ;;
     w) write_file ;;
     u) undo_all ;;
     r) reload ;;
