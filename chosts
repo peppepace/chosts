@@ -1,0 +1,832 @@
+#!/usr/bin/env bash
+#
+# chosts — interactive switchboard for the system hosts file: enable and
+# disable its entries from the terminal, htop style.
+#
+# Copyright (c) 2026 Giuseppe Pace — MIT License (see LICENSE).
+# Written with the assistance of Claude (Anthropic).
+#
+# An entry is a line "ADDRESS name [name...]". Disabling it comments the line
+# out ("# ADDRESS name"); enabling it removes the comment. Nothing else in the
+# file is touched: every other line is written back byte for byte.
+#
+# Changes are staged: toggling an entry only marks it as pending, and nothing
+# reaches the disk until you press w. Before writing, the current file is
+# saved as <file>.chosts.bak. Writing /etc/hosts needs administrator rights:
+# chosts runs as a normal user and calls sudo only for that single copy.
+#
+# File: /etc/hosts, or the one named by the CHOSTS_FILE variable.
+#
+# Dependencies: bash >= 3.2 (the macOS system bash is fine), tput (ncurses),
+#               cp, mktemp; sudo when the file is not writable by the user.
+#
+# Keys:
+#   ↑/↓ or k/j   navigation        g / G    top / bottom of the list
+#   PgUp/PgDn    page              ? or h   help
+#   Space/Enter  toggle the entry, or the whole group on a group row
+#   w            write the pending changes to the file
+#   u            undo all the pending changes
+#   /            filter by name, address or comment (Enter applies, ESC clears)
+#   r            reload the file from disk
+#   q            quit
+#
+# Groups: consecutive entries form a group, titled by the comment above them.
+# On a group row Space enables or disables all its entries at once. Entries
+# for localhost and the like are system entries: a group toggle skips them and
+# disabling one asks for confirmation.
+
+# Compatible with bash 3.2 (the macOS system version): no associative arrays,
+# mapfile or ${var,,}.
+if (( BASH_VERSINFO[0] < 3 || (BASH_VERSINFO[0] == 3 && BASH_VERSINFO[1] < 2) )); then
+  printf '%s\n' "Error: bash >= 3.2 is required (found ${BASH_VERSION})." >&2
+  exit 1
+fi
+
+case "${1:-}" in
+  -h|--help)
+    printf '%s\n' \
+      "Usage: chosts" \
+      "" \
+      "Interactive switchboard for the hosts file: Space toggles an entry," \
+      "w writes the pending changes, ? shows all the keys." \
+      "" \
+      "Environment:" \
+      "  CHOSTS_FILE   file to edit (default: /etc/hosts)"
+    exit 0 ;;
+  "") ;;
+  *) printf '%s\n' "Error: unknown argument '$1' (try --help)." >&2; exit 2 ;;
+esac
+
+# Fractional 'read' timeouts exist since bash 4. With bash 3 the main loop
+# waits for keys in 1-second steps (key response is still immediate) and the
+# tail of escape sequences is read in non-blocking mode.
+declare -i FRAC=0
+TICK=1
+if (( BASH_VERSINFO[0] >= 4 )); then FRAC=1; TICK=0.1; fi
+# In bash 3.2 $'...' is not reliable inside "${var#...}": variables are used.
+TAB=$'\t'; NL=$'\n'; CR=$'\r'
+
+# ---------------- STATE ----------------
+HOSTS=${CHOSTS_FILE:-/etc/hosts}
+BACKUP="${HOSTS}.chosts.bak"
+
+# The file, one element per line. Parallel arrays, indexed by line number.
+# NB: the array must not be called LINES: bash itself assigns LINES and COLUMNS
+# (the window size) after every external command, which would overwrite the
+# first line of the file.
+declare -a FLINES=()               # the line, verbatim
+declare -a KIND=()                 # e = entry, c = comment, o = anything else
+declare -a ORIG=()                 # entries: 1 = enabled in the file on disk
+declare -a ON=()                   # entries: 1 = enabled now (differs from ORIG = pending)
+declare -a BODY=()                 # entries: the line without the leading '#'
+declare -a IP=() NAMES=() CMT=()   # entries: address, names, trailing comment (for display)
+declare -a PROT=()                 # entries: 1 = system entry (localhost and the like)
+declare -a BLOCK=()                # entries: number of the group they belong to
+declare -a BLK_TITLE=() BLK_N=() BLK_ON=()   # per group: title, entries, enabled entries
+
+# The list on screen. Parallel arrays, indexed by row:
+declare -a VKIND=()                # g = group header, e = entry
+declare -a VIDX=()                 # group number or line number
+declare -i SELECTED=0 OFFSET=0 COUNT=0
+CUR_KEY=""                         # kind+index of the selected row: the selection follows it
+declare -i NTOTAL=0 NON=0 PENDING=0 MAXIP=7 MAXNAMES=9 HAVE_CMT=0
+
+FILTER=""                          # substring searched in names, addresses, comments, titles
+declare -i FILTER_EDIT=0           # 1 = the filter is being typed
+declare -a PREV_FRAME=()           # lines of the last frame drawn (see draw)
+declare -i PREV_ROWS=0 PREV_COLS=0
+declare -i NEED_REDRAW=1 ALT_SCREEN=0
+declare -i now=0
+MSG=""                             # outcome of the last action, shown for MSG_TTL seconds
+declare -i MSG_TS=0 MSG_TTL=6 MSG_SHOWN=0
+WORKDIR=""
+R_FOOT="" R_LINE=""
+key="" seq=""
+
+# ---------------- COLOURS / SEQUENCES ----------------
+ESC=$'\033'
+RESET="${ESC}[0m";  BOLD="${ESC}[1m";  DIM="${ESC}[2m"
+FG_BLACK="${ESC}[30m"; FG_RED="${ESC}[31m"; FG_GREEN="${ESC}[32m"
+FG_YELLOW="${ESC}[33m"; FG_WHITE="${ESC}[97m"
+BG_GREEN="${ESC}[42m"; BG_CYAN="${ESC}[46m"; BG_RED="${ESC}[41m"
+HOME_="${ESC}[H"; CLR_EOL="${ESC}[K"; CLR_ALL="${ESC}[2J"
+# Around every screen update: autowrap off (a line that is too long is clipped
+# instead of scrolling the screen) and "synchronized output" (mode 2026: the
+# terminal shows the update all at once; terminals that do not know it ignore
+# the sequence).
+FRAME_BEGIN="${ESC}[?2026h${ESC}[?7l"; FRAME_END="${ESC}[?7h${ESC}[?2026l"
+printf -v SPACES '%*s' 400 ''
+
+# Footer entries, in priority order: (key label)... On narrow terminals only
+# the first ones that fit on the line are shown.
+declare -a FOOT_ITEMS=('?' Help q Quit Space Toggle w Write u Undo / Filter r Reload)
+
+# An address is a dotted quad, or hexadecimal groups with at least two colons
+# and an optional zone (fe80::1%lo0). A name is made of letters, digits, '_',
+# '.' and '-'. The patterns live in variables because bash 3.2 and later
+# versions disagree on how a quoted pattern after =~ is read.
+RE_V4='^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$'
+RE_V6='^[0-9A-Fa-f:.]+(%[A-Za-z0-9._-]+)?$'
+RE_NAME='^[A-Za-z0-9_][A-Za-z0-9_.-]*$'
+
+# ---------------- UTILITIES ----------------
+# fit VAR WIDTH l|r TEXT — truncates or pads TEXT to WIDTH characters and
+# assigns it to VAR. It counts characters, not bytes (unlike printf '%-*s').
+fit() {
+  local _fs=${4:0:$2} _fp
+  local -i _fn=$(( $2 - ${#_fs} ))
+  if (( _fn <= 0 )); then _fp=""
+  elif (( _fn <= ${#SPACES} )); then _fp=${SPACES:0:_fn}
+  else printf -v _fp '%*s' "$_fn" ''
+  fi
+  if [[ "$3" == r ]]; then printf -v "$1" '%s' "${_fp}${_fs}"; else printf -v "$1" '%s' "${_fs}${_fp}"; fi
+}
+
+# Clock in seconds without forking: only time differences are needed.
+epoch() { printf -v "$1" '%s' "$SECONDS"; }
+
+# Status-line message. Control characters are removed: the text may carry a
+# file name or an error message, and must not be able to alter the terminal.
+set_msg() { MSG=${1//[[:cntrl:]]/}; epoch MSG_TS; NEED_REDRAW=1; }
+
+# Text taken from the file, made safe for the screen: TABs become spaces and
+# every other control character is dropped (CWE-150). Result in the variable
+# named by $1. The file itself is never rewritten from these copies.
+clean() {
+  local _c=${2//"$TAB"/ }
+  printf -v "$1" '%s' "${_c//[[:cntrl:]]/}"
+}
+
+# Reads into 'seq' the rest of an escape sequence after the ESC byte; 'seq'
+# stays empty if ESC was pressed on its own. With bash 3 the read is
+# non-blocking (term_raw sets 'min 0 time 0') and may return several queued
+# sequences, separated by ESC, when a key is held down.
+read_seq() {
+  seq=""
+  if (( FRAC )); then
+    IFS= read -rsn2 -t 0.02 seq
+    case "$seq" in '[5'|'[6') IFS= read -rsn1 -t 0.02 _ ;; esac
+  else
+    IFS= read -r seq
+  fi
+}
+
+# ---------------- TERMINAL ----------------
+# 'min 0 time 0': a 'read' without -n returns at once with the bytes already received.
+term_raw()     { tput civis 2>/dev/null; stty -echo -icanon time 0 min 0; }
+term_restore() { stty sane 2>/dev/null; tput cnorm 2>/dev/null; }
+
+full_cleanup() {
+  term_restore
+  if [[ -n "$WORKDIR" ]]; then
+    rm -f "${WORKDIR}/hosts.new" 2>/dev/null
+    rmdir "$WORKDIR" 2>/dev/null
+  fi
+  # Alternate screen: on exit the terminal goes back to what it showed before.
+  if (( ALT_SCREEN )); then
+    tput rmcup 2>/dev/null
+  else
+    printf '%s' "${CLR_ALL}${HOME_}"
+  fi
+}
+
+# ---------------- THE FILE ----------------
+is_ip() {
+  local o
+  if [[ "$1" =~ $RE_V4 ]]; then
+    for o in "${BASH_REMATCH[@]:1}"; do
+      (( 10#$o <= 255 )) || return 1
+    done
+    return 0
+  fi
+  [[ "$1" =~ $RE_V6 && "$1" == *:*:* ]]
+}
+
+# Classifies line $1 and fills the arrays for it.
+#   "1.2.3.4 name [name...] [# comment]"   -> enabled entry
+#   "# 1.2.3.4 name [name...]"             -> disabled entry
+#   any other comment                      -> comment (a possible group title)
+#   anything else (blank, unparsable)      -> left alone
+parse_line() {
+  local -i i=$1 on=1
+  local line=${FLINES[$1]} body main cmt="" t
+  local -a tok=()
+  KIND[i]=o; ORIG[i]=0; ON[i]=0; BODY[i]=""; IP[i]=""; NAMES[i]=""; CMT[i]=""; PROT[i]=0; BLOCK[i]=-1
+
+  line=${line%"$CR"}
+  body=${line#"${line%%[![:space:]]*}"}             # without leading blanks
+  [[ -z "$body" ]] && return 0
+  if [[ "$body" == \#* ]]; then
+    on=0
+    body=${body#"${body%%[!#]*}"}                   # without the leading #'s
+    body=${body#"${body%%[![:space:]]*}"}
+    KIND[i]=c
+    clean t "$body"; CMT[i]=$t
+    [[ -z "$body" ]] && return 0
+  fi
+
+  main=${body%%#*}
+  [[ "$body" == *#* ]] && cmt=${body#*#}
+  # Word splitting with globbing off: no here-string and no fork per line.
+  set -f; tok=($main); set +f
+  (( ${#tok[@]} >= 2 )) || return 0
+  is_ip "${tok[0]}" || return 0
+  for t in "${tok[@]:1}"; do
+    [[ "$t" =~ $RE_NAME ]] || return 0
+  done
+
+  KIND[i]=e; ORIG[i]=$on; ON[i]=$on; BODY[i]=$body
+  IP[i]=${tok[0]}
+  NAMES[i]="${tok[*]:1}"
+  cmt=${cmt#"${cmt%%[![:space:]]*}"}
+  clean t "$cmt"; CMT[i]=$t
+  for t in "${tok[@]:1}"; do
+    case "$t" in
+      localhost|localhost.localdomain|broadcasthost|ip6-localhost|ip6-loopback|ip6-localnet|ip6-mcastprefix|ip6-allnodes|ip6-allrouters)
+        PROT[i]=1 ;;
+    esac
+  done
+  return 0
+}
+
+# Groups: a run of consecutive entries. Its title is the first comment with
+# some text in the run of comment lines right above it, if there is one.
+build_blocks() {
+  local -i i b=-1 inblk=0 incmt=0
+  local title="" t
+  BLK_TITLE=()
+  for (( i=0; i<${#FLINES[@]}; i++ )); do
+    case "${KIND[i]}" in
+      e)
+        if (( ! inblk )); then
+          b+=1; inblk=1
+          # decorations around the title ("=== web ===", "web:") are dropped
+          t=${title#"${title%%[!-=*:#[:space:]]*}"}
+          t=${t%"${t##*[!-=*:#[:space:]]}"}
+          BLK_TITLE[b]=$t
+        fi
+        BLOCK[i]=$b; incmt=0; title="" ;;
+      c)
+        inblk=0
+        if (( ! incmt )); then incmt=1; title=""; fi
+        [[ -z "$title" && -n "${CMT[i]}" ]] && title=${CMT[i]} ;;
+      *)
+        inblk=0; incmt=0; title="" ;;
+    esac
+  done
+}
+
+# Loads the file into the arrays. False if it cannot be read.
+load_file() {
+  local line
+  local -i i
+  FLINES=(); KIND=(); ORIG=(); ON=(); BODY=(); IP=(); NAMES=(); CMT=(); PROT=(); BLOCK=()
+  [[ -f "$HOSTS" && -r "$HOSTS" ]] || return 1
+  # '|| [[ -n ... ]]': the last line counts even without a final newline.
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    FLINES+=("$line")
+  done < "$HOSTS"
+  for (( i=0; i<${#FLINES[@]}; i++ )); do
+    parse_line "$i"
+  done
+  build_blocks
+  return 0
+}
+
+# The line to write for line $1, in R_LINE. A line whose state did not change
+# is returned exactly as it was read. A changed entry is its body, with or
+# without a leading "# "; a carriage return at the end of the line is kept.
+render_line() {
+  local -i i=$1
+  if [[ "${KIND[i]}" != e ]] || (( ON[i] == ORIG[i] )); then
+    R_LINE=${FLINES[i]}
+    return
+  fi
+  if (( ON[i] )); then R_LINE=${BODY[i]}; else R_LINE="# ${BODY[i]}"; fi
+  [[ "${FLINES[i]}" == *"$CR" ]] && R_LINE+=$CR
+  return 0
+}
+
+# ---------------- THE LIST ----------------
+# Rebuilds the rows on screen from the arrays: every group with at least one
+# entry passing the filter gets a header row followed by those entries.
+build_view() {
+  local -i i b prev=-1 nomatch k found=0
+  VKIND=(); VIDX=(); BLK_N=(); BLK_ON=()
+  NTOTAL=0; NON=0; PENDING=0; MAXIP=7; MAXNAMES=9; HAVE_CMT=0
+  for (( i=0; i<${#FLINES[@]}; i++ )); do
+    [[ "${KIND[i]}" == e ]] || continue
+    b=${BLOCK[i]}
+    NTOTAL+=1
+    BLK_N[b]=$(( ${BLK_N[b]:-0} + 1 ))
+    if (( ON[i] )); then
+      NON+=1
+      BLK_ON[b]=$(( ${BLK_ON[b]:-0} + 1 ))
+    fi
+    (( ON[i] != ORIG[i] )) && PENDING+=1
+    if [[ -n "$FILTER" ]]; then
+      # case-insensitive comparison
+      shopt -s nocasematch
+      [[ "${NAMES[i]}" == *"$FILTER"* || "${IP[i]}" == *"$FILTER"* \
+         || "${CMT[i]}" == *"$FILTER"* || "${BLK_TITLE[b]}" == *"$FILTER"* ]]; nomatch=$?
+      shopt -u nocasematch
+      (( nomatch )) && continue
+    fi
+    if (( b != prev )); then
+      VKIND+=(g); VIDX+=("$b"); prev=$b
+    fi
+    VKIND+=(e); VIDX+=("$i")
+    (( ${#IP[i]} > MAXIP )) && MAXIP=${#IP[i]}
+    (( ${#NAMES[i]} > MAXNAMES )) && MAXNAMES=${#NAMES[i]}
+    [[ -n "${CMT[i]}" ]] || (( PROT[i] )) && HAVE_CMT=1
+  done
+  COUNT=${#VKIND[@]}
+
+  # The selection follows the row it was on, not its position.
+  if [[ -n "$CUR_KEY" ]]; then
+    for (( k=0; k<COUNT; k++ )); do
+      if [[ "${VKIND[k]}${VIDX[k]}" == "$CUR_KEY" ]]; then SELECTED=$k; found=1; break; fi
+    done
+  fi
+  (( SELECTED > COUNT - 1 )) && SELECTED=$(( COUNT - 1 ))
+  (( SELECTED < 0 )) && SELECTED=0
+  if (( ! found )); then
+    CUR_KEY=""
+    (( COUNT > 0 )) && CUR_KEY="${VKIND[SELECTED]}${VIDX[SELECTED]}"
+  fi
+  return 0
+}
+
+move() {
+  (( SELECTED += $1 ))
+  (( SELECTED > COUNT - 1 )) && SELECTED=$(( COUNT - 1 ))
+  (( SELECTED < 0 )) && SELECTED=0
+  CUR_KEY=""
+  (( COUNT > 0 )) && CUR_KEY="${VKIND[SELECTED]}${VIDX[SELECTED]}"
+  return 0
+}
+
+move_to() {
+  SELECTED=$1
+  move 0
+}
+
+# ---------------- UI COMPONENTS ----------------
+# Footer in R_FOOT, at most $1 columns wide. While the filter is being typed
+# it shows the input field.
+footer() {
+  local -i cols=$1 used=0 need i
+  local k l
+  R_FOOT=""
+  if (( FILTER_EDIT )); then
+    need=$(( cols - 38 )); (( need < 1 )) && need=1
+    R_FOOT="${BOLD} Filter: ${RESET}${FILTER:0:need}${BG_CYAN} ${RESET}  ${DIM}Enter: apply   ESC: cancel${RESET}"
+    return
+  fi
+  for (( i=0; i<${#FOOT_ITEMS[@]}; i+=2 )); do
+    k=${FOOT_ITEMS[i]}; l=${FOOT_ITEMS[i+1]}
+    need=$(( ${#k} + ${#l} + 3 ))
+    (( used + need > cols - 1 )) && break
+    R_FOOT+="${BOLD}${FG_WHITE}${k}${RESET}${BG_CYAN}${FG_BLACK} ${l} ${RESET} "
+    used+=need
+  done
+}
+
+draw() {
+  local rows cols
+  rows=$(tput lines); cols=$(tput cols)
+  (( cols < 40 )) && cols=40
+  local visible=$(( rows - 4 ))
+  (( visible < 1 )) && visible=1
+
+  # constraints on the selection and on the scroll window
+  if (( COUNT > 0 )); then
+    (( SELECTED < 0 )) && SELECTED=0
+    (( SELECTED > COUNT - 1 )) && SELECTED=$(( COUNT - 1 ))
+    (( SELECTED < OFFSET )) && OFFSET=$SELECTED
+    (( SELECTED > OFFSET + visible - 1 )) && OFFSET=$(( SELECTED - visible + 1 ))
+    (( OFFSET < 0 )) && OFFSET=0
+  else
+    OFFSET=0
+  fi
+
+  # The screen is composed in L, one entry per line; at the end only the lines
+  # that differ from those already on screen (PREV_FRAME) are written.
+  # Full-width lines carry no CLR_EOL: past the last column it would erase the
+  # last character.
+  local -a L=()
+  local cell text
+
+  # --- line 1: the counters and the file (last: its path may be long) ---
+  text=" chosts   Entries: ${NTOTAL}   On: ${NON}   Off: $(( NTOTAL - NON ))"
+  [[ -n "$FILTER" ]] && text+="   Filter: ${FILTER}"
+  text+="   ${HOSTS}"
+  L+=("${DIM}${text:0:cols-1}${RESET}${CLR_EOL}")
+
+  # --- line 2: outcome of the last action, or the pending changes ---
+  epoch now
+  MSG_SHOWN=0
+  if [[ -n "$MSG" ]] && (( now - MSG_TS < MSG_TTL )); then
+    MSG_SHOWN=1
+    L+=("${FG_YELLOW}${BOLD} ${MSG:0:cols-2}${RESET}${CLR_EOL}")
+  else
+    MSG=""
+    if (( PENDING > 0 )); then
+      text=" * ${PENDING} pending change"; (( PENDING > 1 )) && text+="s"
+      text+=" — not written yet.  w: write   u: undo"
+      L+=("${FG_YELLOW}${BOLD}${text:0:cols-1}${RESET}${CLR_EOL}")
+    else
+      L+=("${CLR_EOL}")
+    fi
+  fi
+
+  # --- column widths: state, address, names and, if there is room, comment ---
+  # Layout of a row: marker(1) state(3) ' ' address ' ' names [' ' comment]
+  local -i wip=$MAXIP wn wc=0 rest
+  (( wip > 39 )) && wip=39
+  rest=$(( cols - 6 - wip ))
+  (( rest < 10 )) && rest=10
+  wn=$rest
+  if (( HAVE_CMT && rest - MAXNAMES - 1 >= 8 )); then
+    wn=$MAXNAMES
+    wc=$(( rest - wn - 1 ))
+  fi
+
+  # --- column headers ---
+  local hdr
+  fit cell 3 l "ST";         hdr=" ${cell} "
+  fit cell "$wip" l "ADDRESS"; hdr+="${cell} "
+  fit cell "$wn" l "NAMES";  hdr+="$cell"
+  if (( wc > 0 )); then fit cell "$wc" l "COMMENT"; hdr+=" ${cell}"; fi
+  fit hdr "$cols" l "$hdr"
+  L+=("${BG_GREEN}${FG_BLACK}${BOLD}${hdr}${RESET}")
+
+  # --- rows: group headers and entries ---
+  local -i i idx li selected pend
+  local st c_st c_ip c_nm c_cm mark row title note
+  for (( i=0; i<visible; i++ )); do
+    idx=$(( OFFSET + i ))
+    if (( COUNT == 0 || idx >= COUNT )); then
+      if (( COUNT == 0 && i == 0 )); then
+        if [[ -n "$FILTER" ]]; then text=" No entry matches the filter."; else text=" No entries found in this file."; fi
+        L+=("${DIM}${text:0:cols-1}${RESET}${CLR_EOL}")
+      else
+        L+=("${CLR_EOL}")
+      fi
+      continue
+    fi
+    li=${VIDX[idx]}
+    (( idx == SELECTED )) && selected=1 || selected=0
+
+    if [[ "${VKIND[idx]}" == g ]]; then
+      title=${BLK_TITLE[li]}
+      [[ -z "$title" ]] && title="(untitled)"
+      fit cell "$cols" l " ▾ ${title}  (${BLK_ON[li]:-0}/${BLK_N[li]:-0} on)"
+      if (( selected )); then
+        L+=("${BG_CYAN}${FG_BLACK}${BOLD}${cell}${RESET}")
+      else
+        L+=("${BOLD}${cell}${RESET}")
+      fi
+      continue
+    fi
+
+    (( ON[li] != ORIG[li] )) && pend=1 || pend=0
+    if (( ON[li] )); then st="on"; else st="off"; fi
+    if (( pend )); then mark="*"; else mark=" "; fi
+    note=${CMT[li]}
+    (( PROT[li] )) && note="system${note:+ · ${note}}"
+
+    if (( selected )); then
+      fit cell 3 l "$st";             row="${mark}${cell} "
+      fit cell "$wip" l "${IP[li]}";  row+="${cell} "
+      fit cell "$wn" l "${NAMES[li]}"; row+="$cell"
+      if (( wc > 0 )); then fit cell "$wc" l "$note"; row+=" ${cell}"; fi
+      fit row "$cols" l "$row"
+      L+=("${BG_CYAN}${FG_BLACK}${row}${RESET}")
+      continue
+    fi
+
+    # An enabled entry is bright, a disabled one is dimmed; the marker and the
+    # state of a pending change are yellow.
+    if (( ON[li] )); then
+      c_st=$FG_GREEN; c_ip=""; c_nm="${BOLD}${FG_WHITE}"
+    else
+      c_st=$FG_RED; c_ip=$DIM; c_nm=$DIM
+    fi
+    (( pend )) && c_st="${BOLD}${FG_YELLOW}"
+    c_cm=$DIM
+    fit cell 3 l "$st";              row="${FG_YELLOW}${BOLD}${mark}${RESET}${c_st}${cell}${RESET} "
+    fit cell "$wip" l "${IP[li]}";   row+="${c_ip}${cell}${RESET} "
+    fit cell "$wn" l "${NAMES[li]}"; row+="${c_nm}${cell}${RESET}"
+    if (( wc > 0 )); then fit cell "$wc" l "$note"; row+=" ${c_cm}${cell}${RESET}"; fi
+    L+=("${row}${CLR_EOL}")
+  done
+
+  # --- footer ---
+  footer "$cols"
+  L+=("${R_FOOT}${CLR_EOL}")
+
+  # --- write only the lines that changed ---
+  # Redrawing the whole screen every time causes flicker: each line is placed
+  # with an absolute sequence and rewritten only if it differs from the one on
+  # screen. After a resize, or when the screen has been used by something else
+  # (PREV_FRAME cleared by invalidate), everything is rewritten.
+  if (( rows != PREV_ROWS || cols != PREV_COLS )); then
+    PREV_FRAME=(); PREV_ROWS=$rows; PREV_COLS=$cols
+  fi
+  local out=""
+  local -i y n=${#L[@]}
+  (( n > rows )) && n=rows
+  for (( y=0; y<n; y++ )); do
+    [[ "${L[y]}" == "${PREV_FRAME[y]:-}" ]] && continue
+    out+="${ESC}[$(( y + 1 ));1H${L[y]}"
+  done
+  PREV_FRAME=("${L[@]}")
+  [[ -n "$out" ]] && printf '%s' "${FRAME_BEGIN}${out}${FRAME_END}"
+  return 0
+}
+
+# The screen has been dirtied (confirmation, help, sudo, resize): the next
+# draw must rewrite every line.
+invalidate() { PREV_FRAME=(); }
+
+confirm() {
+  local msg=$1 rows ans
+  rows=$(tput lines)
+  printf '%s' "${ESC}[${rows};1H${BG_RED}${FG_WHITE}${BOLD} ${msg} [y/N] ${RESET}${CLR_EOL}"
+  read -rsn1 ans
+  read_seq                      # tail of a possible escape sequence (arrow keys)
+  NEED_REDRAW=1
+  [[ "$ans" == [yY] ]]
+}
+
+show_help() {
+  local b=$BOLD r=$RESET
+  printf '%s' "${CLR_ALL}${HOME_}"
+  printf '%s\n' \
+    "${b} chosts — keys${r}" \
+    "" \
+    "${b} Navigation${r}" \
+    "   ↑ ↓  k j        previous / next row" \
+    "   PgUp PgDn       page                  g G  Home End   top / bottom of the list" \
+    "" \
+    "${b} Entries${r}" \
+    "   Space  Enter    enable / disable the entry (staged: marked with *)" \
+    "                   on a group row: enable / disable all its entries" \
+    "   w               write the pending changes to the file" \
+    "   u               undo all the pending changes" \
+    "" \
+    "${b} View${r}" \
+    "   /               filter on names, addresses and comments (Enter applies, ESC clears)" \
+    "   r               reload the file from disk" \
+    "" \
+    "   ? h             this help                 q   quit" \
+    "" \
+    "${DIM} Nothing is written until you press w. The previous file is kept as${r}" \
+    "${DIM} ${BACKUP}${r}" \
+    "${DIM} File to edit: CHOSTS_FILE variable (default /etc/hosts).${r}" \
+    "" \
+    "${DIM} Press any key to go back...${r}"
+  read -rsn1 _
+  read_seq                      # tail of a possible escape sequence (arrow keys)
+  NEED_REDRAW=1
+}
+
+# ---------------- ACTIONS ----------------
+# Space on an entry toggles it. On a group row it acts on the entries of the
+# group that are on screen (those passing the filter), system entries excluded:
+# if any of them is enabled they are all disabled, otherwise all enabled.
+toggle_selected() {
+  (( COUNT == 0 )) && return 0
+  MSG=""                        # a new change shows the pending line at once
+  local -i li=${VIDX[SELECTED]} k any=0 target changed=0
+  if [[ "${VKIND[SELECTED]}" == e ]]; then
+    if (( PROT[li] && ON[li] )); then
+      confirm "'${NAMES[li]}' is a system entry: disable it anyway?" || return 0
+    fi
+    ON[li]=$(( ! ON[li] ))
+    build_view
+    return 0
+  fi
+  for (( k=0; k<COUNT; k++ )); do
+    [[ "${VKIND[k]}" == e ]] || continue
+    (( BLOCK[VIDX[k]] == li && ! PROT[VIDX[k]] && ON[VIDX[k]] )) && any=1
+  done
+  target=$(( ! any ))
+  for (( k=0; k<COUNT; k++ )); do
+    [[ "${VKIND[k]}" == e ]] || continue
+    if (( BLOCK[VIDX[k]] == li && ! PROT[VIDX[k]] )); then
+      ON[VIDX[k]]=$target; changed+=1
+    fi
+  done
+  (( changed == 0 )) && set_msg "this group has only system entries: toggle them one by one"
+  build_view
+  return 0
+}
+
+undo_all() {
+  local -i i
+  if (( PENDING == 0 )); then set_msg "no pending changes"; return 0; fi
+  confirm "Undo ${PENDING} pending change(s)?" || return 0
+  for (( i=0; i<${#FLINES[@]}; i++ )); do
+    [[ "${KIND[i]}" == e ]] && ON[i]=${ORIG[i]}
+  done
+  build_view
+  set_msg "pending changes undone"
+}
+
+reload() {
+  if (( PENDING > 0 )); then
+    confirm "Reload from disk and lose ${PENDING} pending change(s)?" || return 0
+  fi
+  if load_file; then
+    build_view
+    set_msg "reloaded from disk"
+  else
+    build_view
+    set_msg "reload FAILED: the file cannot be read"
+  fi
+}
+
+# True if the file on disk is still the one that was loaded.
+disk_unchanged() {
+  local line
+  local -i n=0
+  [[ -f "$HOSTS" && -r "$HOSTS" ]] || return 1
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    (( n < ${#FLINES[@]} )) || return 1
+    [[ "$line" == "${FLINES[n]}" ]] || return 1
+    n+=1
+  done < "$HOSTS"
+  (( n == ${#FLINES[@]} ))
+}
+
+# Writes the pending changes. The new content is prepared in a private
+# directory, the current file is saved as BACKUP and then overwritten in
+# place with 'cp', which keeps its owner and permissions. sudo is used only
+# when the user cannot write the file (or its backup), and only for those two
+# copies: the paths are passed as arguments, never pasted into a command line.
+write_file() {
+  local -i i n=$PENDING need_sudo=0 rc
+  local tmp err dir
+  if (( PENDING == 0 )); then set_msg "nothing to write"; return 0; fi
+  if ! disk_unchanged; then
+    set_msg "not written: the file changed on disk since it was loaded. Press r to reload (pending changes will be lost)"
+    return 0
+  fi
+
+  tmp="${WORKDIR}/hosts.new"
+  for (( i=0; i<${#FLINES[@]}; i++ )); do
+    render_line "$i"
+    printf '%s\n' "$R_LINE"
+  done > "$tmp" || { set_msg "write FAILED: cannot prepare the new file"; return 0; }
+
+  dir=${HOSTS%/*}; [[ "$dir" == "$HOSTS" ]] && dir="."
+  if (( EUID != 0 )); then
+    [[ -w "$HOSTS" ]] || need_sudo=1
+    [[ -w "$BACKUP" || ( ! -e "$BACKUP" && -w "$dir" ) ]] || need_sudo=1
+  fi
+
+  if (( need_sudo )); then
+    if ! command -v sudo >/dev/null 2>&1; then
+      set_msg "write FAILED: ${HOSTS} is not writable and 'sudo' was not found"
+      return 0
+    fi
+    term_restore
+    printf '%s' "${CLR_ALL}${HOME_}"
+    printf '%s\n' "${BOLD}chosts${RESET} — writing ${n} change(s) to ${HOSTS}" \
+                  "Administrator rights are needed: sudo may ask for your password." ""
+    trap ':' INT                    # Ctrl-C cancels sudo, not chosts
+    sudo sh -c 'cp -p "$1" "$2" && cp "$3" "$1"' chosts "$HOSTS" "$BACKUP" "$tmp"
+    rc=$?
+    trap 'exit 130' INT
+    term_raw
+    NEED_REDRAW=1
+    err="sudo did not complete the copy"
+  else
+    err=$( { cp -p "$HOSTS" "$BACKUP" && cp "$tmp" "$HOSTS"; } 2>&1 )
+    rc=$?
+    err=${err##*"$NL"}
+  fi
+  rm -f "$tmp" 2>/dev/null
+
+  if (( rc != 0 )); then
+    set_msg "write FAILED — ${err:-unknown error}. Your changes are still pending."
+    return 0
+  fi
+  if load_file; then
+    build_view
+    if (( PENDING == 0 )); then
+      set_msg "written ${n} change(s) — previous version kept as ${BACKUP##*/}"
+    else
+      set_msg "written, but the file on disk does not match: check ${HOSTS}"
+    fi
+  else
+    build_view
+    set_msg "written, but ${HOSTS} cannot be read back"
+  fi
+  return 0
+}
+
+# ---------------- PREREQUISITES ----------------
+command -v tput >/dev/null 2>&1 || { printf '%s\n' "Error: 'tput' not found (ncurses package)." >&2; exit 1; }
+[[ -t 0 && -t 1 ]] || { printf '%s\n' "Error: an interactive terminal is required." >&2; exit 1; }
+[[ -f "$HOSTS" ]] || { printf '%s\n' "Error: '${HOSTS}' not found." >&2; exit 1; }
+[[ -r "$HOSTS" ]] || { printf '%s\n' "Error: '${HOSTS}' is not readable." >&2; exit 1; }
+
+# Private working directory (mktemp -d: random name, 0700 permissions) for the
+# new content of the file before it is copied into place.
+tmpbase=${XDG_RUNTIME_DIR:-}
+[[ -n "$tmpbase" && -d "$tmpbase" && -w "$tmpbase" ]] || tmpbase=${TMPDIR:-/tmp}
+WORKDIR=$(mktemp -d "${tmpbase%/}/chosts.XXXXXX") \
+  || { printf '%s\n' "Error: mktemp failed." >&2; exit 1; }
+
+trap full_cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'NEED_REDRAW=1' WINCH
+
+load_file || { printf '%s\n' "Error: cannot read '${HOSTS}'." >&2; exit 1; }
+build_view
+# Start on the first entry rather than on its group header.
+(( COUNT > 1 )) && move_to 1
+
+tput smcup 2>/dev/null && ALT_SCREEN=1
+term_raw
+
+# ---------------- MAIN LOOP ----------------
+while true; do
+  # The screen is redrawn after a key or a resize, and once more when the
+  # message on the second line expires.
+  if (( MSG_SHOWN )); then
+    epoch now
+    (( now - MSG_TS >= MSG_TTL )) && NEED_REDRAW=1
+  fi
+  if (( NEED_REDRAW )); then
+    invalidate
+    draw
+    NEED_REDRAW=0
+  fi
+
+  # Empty IFS: this keeps a space distinguishable from Enter (empty key).
+  IFS= read -rsn1 -t "$TICK" key || continue
+
+  # Escape sequences (arrows, page keys) and a lone ESC: valid in every mode.
+  if [[ "$key" == "$ESC" ]]; then
+    read_seq
+    if [[ -z "$seq" ]]; then
+      # lone ESC: cancel typing and clear the filter
+      if (( FILTER_EDIT )) || [[ -n "$FILTER" ]]; then
+        FILTER=""; FILTER_EDIT=0
+        build_view; draw
+      fi
+      continue
+    fi
+    # one or more queued sequences (key held down), separated by ESC
+    while :; do
+      case "${seq%%"$ESC"*}" in
+        '[A'*)       move -1 ;;
+        '[B'*)       move 1 ;;
+        '[5'*)       move -10 ;;                  # PgUp
+        '[6'*)       move 10 ;;                   # PgDn
+        '[H'*|'OH'*) move_to 0 ;;
+        '[F'*|'OF'*) move_to $(( COUNT - 1 )) ;;
+      esac
+      [[ "$seq" == *"$ESC"* ]] || break
+      seq=${seq#*"$ESC"}
+    done
+    draw
+    continue
+  fi
+
+  # Typing the filter: every key edits the text and the list is updated.
+  if (( FILTER_EDIT )); then
+    case "$key" in
+      '')            FILTER_EDIT=0; draw ;;                       # Enter
+      $'\177'|$'\b') FILTER=${FILTER%?}; build_view; draw ;;
+      [[:print:]])   (( ${#FILTER} < 40 )) && FILTER+=$key; build_view; draw ;;
+    esac
+    continue
+  fi
+
+  case "$key" in
+    q)
+      if (( PENDING > 0 )); then
+        confirm "Quit and lose ${PENDING} pending change(s)?" && break
+      else
+        break
+      fi ;;
+    j) move 1;  draw ;;
+    k) move -1; draw ;;
+    g) move_to 0; draw ;;
+    G) move_to $(( COUNT - 1 )); draw ;;
+    ' '|'') toggle_selected; (( NEED_REDRAW )) || draw ;;
+    w) write_file ;;
+    u) undo_all ;;
+    r) reload ;;
+    /) FILTER_EDIT=1; draw ;;
+    '?'|h) show_help ;;
+  esac
+done
+
+exit 0
