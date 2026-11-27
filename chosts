@@ -100,7 +100,7 @@ declare -i now=0
 MSG=""                             # outcome of the last action, shown for MSG_TTL seconds
 declare -i MSG_TS=0 MSG_TTL=6 MSG_SHOWN=0
 WORKDIR=""
-R_FOOT="" R_LINE=""
+R_FOOT="" R_LINE="" R_PHYS="" R_WHY=""
 key="" seq=""
 
 # ---------------- COLOURS / SEQUENCES ----------------
@@ -661,15 +661,54 @@ disk_unchanged() {
   (( n == ${#FLINES[@]} ))
 }
 
+# Decides whether root may write the file. Root follows links and replaces
+# whatever it finds, so the path must be one that nobody else can rearrange
+# (CWE-59, CWE-367): the file is a regular file and not a link, and its folder
+# and every folder above it, up to /, belong to root or to the current user
+# and cannot be written by group or others. The folder is resolved to its
+# physical path first, so links along the way are checked as what they point
+# to. A normal /etc/hosts passes; a file in a shared folder does not.
+# $1 = folder of the file. On success R_PHYS is the physical path of the file;
+# otherwise R_WHY says what is wrong.
+sudo_path_ok() {
+  local d out perms uid
+  local -a f=()
+  R_WHY=""; R_PHYS=""
+  if [[ -L "$HOSTS" || ! -f "$HOSTS" ]]; then
+    R_WHY="the file is a symbolic link or not a regular file"
+    return 1
+  fi
+  d=$(cd -P -- "$1" 2>/dev/null && pwd -P) || d=""
+  if [[ "$d" != /* ]]; then
+    R_WHY="the folder of the file cannot be resolved"
+    return 1
+  fi
+  R_PHYS="${d%/}/${HOSTS##*/}"
+  while :; do
+    # 'ls -ldn': permissions in the first field, numeric owner in the third
+    out=$(ls -ldn -- "$d" 2>/dev/null) || out=""
+    set -f; f=($out); set +f
+    perms=${f[0]:-}; uid=${f[2]:-}
+    if (( ${#perms} < 10 )) || [[ "${perms:0:1}" != d || "${perms:5:1}" == w || "${perms:8:1}" == w ]] \
+       || [[ "$uid" != 0 && "$uid" != "$EUID" ]]; then
+      R_WHY="the folder ${d} can be changed by other users"
+      return 1
+    fi
+    [[ "$d" == "/" ]] && break
+    d=${d%/*}; [[ -z "$d" ]] && d="/"
+  done
+  return 0
+}
+
 # Writes the pending changes. The new content is prepared in a private
 # directory, the current file is saved as BACKUP and then overwritten in
 # place with 'cp', which keeps its owner and permissions. sudo is used only
 # when the user cannot write the file (or its backup), and only for those two
 # copies: the paths are passed as arguments, never pasted into a command line.
-# sudo is refused when the folder of the file can be written by other users.
+# sudo is used only on a path that no other user can tamper with (sudo_path_ok).
 write_file() {
   local -i i n=$PENDING need_sudo=0 rc
-  local tmp err dir perms
+  local tmp err dir
   if (( PENDING == 0 )); then set_msg "nothing to write"; return 0; fi
   if ! disk_unchanged; then
     set_msg "not written: the file changed on disk since it was loaded. Press r to reload (pending changes will be lost)"
@@ -702,14 +741,9 @@ write_file() {
       set_msg "write FAILED: the file is not writable and 'sudo' was not found"
       return 0
     fi
-    # Root must not write in a folder that other users can write: they could
-    # swap the file or its backup for a link at any moment. 'ls -ldL' gives
-    # the permissions of the folder itself, also when it is reached through a
-    # link (/etc on macOS); characters 6 and 9 are the group and others 'w'.
-    perms=$(ls -ldL "$dir" 2>/dev/null); perms=${perms%% *}
-    if (( ${#perms} < 10 )) || [[ "${perms:5:1}" == w || "${perms:8:1}" == w ]]; then
+    if ! sudo_path_ok "$dir"; then
       rm -f "$tmp" 2>/dev/null
-      set_msg "write FAILED: sudo is not used in a folder that other users can write"
+      set_msg "write FAILED: sudo not used — ${R_WHY}"
       return 0
     fi
     term_restore
@@ -720,8 +754,9 @@ write_file() {
     # The old backup is removed and the new one is created with noclobber
     # (set -C), which refuses to write through anything already there; cp -p
     # then gives it the content, permissions and date of the file.
-    sudo sh -c 'rm -f "$2" && ( set -C; umask 077; : > "$2" ) && cp -p "$1" "$2" && cp "$3" "$1"' \
-      chosts "$HOSTS" "$BACKUP" "$tmp"
+    # R_PHYS is the path checked by sudo_path_ok, free of links.
+    sudo sh -c '[ -f "$1" ] && [ ! -L "$1" ] && rm -f "$2" && ( set -C; umask 077; : > "$2" ) && cp -p "$1" "$2" && cp "$3" "$1"' \
+      chosts "$R_PHYS" "${R_PHYS}.chosts.bak" "$tmp"
     rc=$?
     trap 'exit 130' INT
     term_raw
