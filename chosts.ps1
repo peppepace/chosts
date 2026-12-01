@@ -692,6 +692,116 @@ function Get-HelpLines([string]$Backup) {
     )
 }
 
+# ---------------- WRITING ----------------
+
+# The single write procedure. It is kept as text because the same text also runs
+# in the elevated process (via -EncodedCommand), so it must not use anything
+# defined in this file. It never throws: every outcome is an exit code.
+#  0 written                       10 file missing, not a file, or a link
+# 11 backup is a link or a folder  12 file in use by another program
+# 13 I/O error                     20 access denied before the file was touched
+# The file is opened before the backup is made: a denied or shared open
+# leaves both the file and the old backup as they were, so 20 can be retried
+# elevated. It is then overwritten in place on that same handle, which keeps
+# its owner, ACL and attributes, like 'cp' does in the bash version.
+$script:WriteProcedure = @'
+param([string]$Hosts, [string]$Backup, [string]$Temp)
+$ErrorActionPreference = 'Stop'
+$notFile = [IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Directory
+$stage = 'check'
+$fs = $null
+try {
+    if ([IO.File]::GetAttributes($Hosts) -band $notFile) { return 10 }
+    $stage = 'temp'
+    [byte[]]$new = [IO.File]::ReadAllBytes($Temp)
+
+    $stage = 'open'
+    $fs = [IO.FileStream]::new($Hosts, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::Read)
+    # Checked again now that it is open: a link put in its place after the
+    # first check would have been followed by the open. Nothing is touched yet.
+    if ([IO.File]::GetAttributes($Hosts) -band $notFile) { return 10 }
+
+    $stage = 'backup'
+    # The old content is read through the open handle, so the backup holds
+    # exactly the bytes about to be replaced (FileShare.Read keeps writers out).
+    [byte[]]$old = New-Object byte[] $fs.Length
+    $got = 0
+    while ($got -lt $old.Length) {
+        $n = $fs.Read($old, $got, $old.Length - $got)
+        if ($n -le 0) { return 13 }
+        $got += $n
+    }
+    $battr = $null
+    try { $battr = [IO.File]::GetAttributes($Backup) }
+    catch {
+        $b = $_.Exception.GetBaseException()
+        if (-not ($b -is [IO.FileNotFoundException] -or $b -is [IO.DirectoryNotFoundException])) { throw }
+    }
+    if ($null -ne $battr) {
+        if ($battr -band $notFile) { return 11 }
+        [IO.File]::Delete($Backup)
+    }
+    # CreateNew never writes through an object that is already there (set -C).
+    $bs = [IO.FileStream]::new($Backup, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    try {
+        $bs.Write($old, 0, $old.Length)
+        $bs.Flush($true)
+    }
+    finally { $bs.Dispose() }
+
+    $stage = 'write'
+    $fs.SetLength(0)
+    $fs.Position = 0
+    $fs.Write($new, 0, $new.Length)
+    $fs.Flush($true)
+    return 0
+}
+catch {
+    $e = $_.Exception.GetBaseException()
+    $denied = $e -is [UnauthorizedAccessException] -or $e -is [Security.SecurityException]
+    $missing = $e -is [IO.FileNotFoundException] -or $e -is [IO.DirectoryNotFoundException] -or
+        $e -is [IO.DriveNotFoundException] -or $e -is [ArgumentException] -or
+        $e -is [NotSupportedException] -or $e -is [IO.PathTooLongException]
+    # 0x80070020 sharing violation, 0x80070021 lock violation
+    $shared = $e -is [IO.IOException] -and ($e.HResult -eq -2147024864 -or $e.HResult -eq -2147024863)
+    if ($stage -eq 'check') {
+        if ($denied) { return 20 }
+        return 10
+    }
+    if ($stage -eq 'open') {
+        if ($denied) { return 20 }
+        if ($shared) { return 12 }
+        if ($missing) { return 10 }
+        return 13
+    }
+    if ($stage -eq 'backup' -and $denied) { return 20 }
+    return 13
+}
+finally {
+    if ($null -ne $fs) { try { $fs.Dispose() } catch { } }
+}
+'@
+
+function Invoke-WriteProcedure([string]$Hosts, [string]$Backup, [string]$Temp) {
+    return [int](& ([scriptblock]::Create($script:WriteProcedure)) $Hosts $Backup $Temp)
+}
+
+# The status line message for a failed write (codes of the write procedure).
+function Get-WriteMessage([int]$Code, [string]$Hosts) {
+    $file = Remove-ControlChar $Hosts
+    # Split by hand: GetFileName throws on characters that are invalid in a path.
+    $bak = $file.Substring($file.LastIndexOfAny([char[]]'\/') + 1) + '.chosts.bak'
+    switch ($Code) {
+        10 { $why = "$file is missing, is not a regular file, or is a link." }
+        11 { $why = "$bak is a link or a folder. Remove it and try again." }
+        12 { $why = 'the file is in use by another program.' }
+        13 { $why = "error while writing $file. If it is damaged, the previous version is in $bak." }
+        20 { $why = "access to $file was denied." }
+        default { $why = "unknown error (code $Code)." }
+    }
+    return "write FAILED $($script:Sym.Dash) $why Your changes are still pending."
+}
+
 # ---------------- START ----------------
 
 function Start-Chosts([object[]]$Arguments) {
