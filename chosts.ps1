@@ -1212,6 +1212,10 @@ function Invoke-KeyCommand([hashtable]$S, [ConsoleKeyInfo]$Key) {
 
 function Invoke-Key([hashtable]$S, [ConsoleKeyInfo]$Key) {
     if (Test-InterruptKey $Key) { return 'interrupt' }
+    # Alt+key has no meaning here: bash gets it as ESC plus the key and ignores
+    # it. AltGr arrives as Ctrl+Alt and types characters, so it goes through.
+    $mods = $Key.Modifiers
+    if (($mods -band [ConsoleModifiers]::Alt) -and -not ($mods -band [ConsoleModifiers]::Control)) { return '' }
 
     # Navigation and ESC work in every mode, like the escape sequences in bash.
     switch ($Key.Key) {
@@ -1374,8 +1378,12 @@ function Invoke-ReloadKey([hashtable]$S) {
 
 # The file to edit: CHOSTS_FILE, or the system hosts file. A relative path is
 # taken from the PowerShell location, which can differ from the process folder.
+# '' when neither is known: Get-StartupError then says so.
 function Resolve-HostsPath([string]$EnvValue, [string]$SystemRoot) {
-    if (-not $EnvValue) { return Join-Path $SystemRoot 'System32\drivers\etc\hosts' }
+    if (-not $EnvValue) {
+        if (-not $SystemRoot) { return '' }
+        return Join-Path $SystemRoot 'System32\drivers\etc\hosts'
+    }
     try { return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($EnvValue) }
     catch { return $EnvValue }
 }
@@ -1387,7 +1395,7 @@ function Get-StartupError([string[]]$Arguments, [string]$Path, [bool]$Interactiv
     if ($Arguments.Count -gt 0) { $first = [string]$Arguments[0] }
     if ($first -ceq '-h' -or $first -ceq '--help') {
         $usage = @(
-            'Usage: chosts', '',
+            'Usage: chosts.ps1', '',
             'Interactive switchboard for the hosts file: Space toggles an entry,',
             'w writes the pending changes, ? shows all the keys.', '',
             'Environment:',
@@ -1397,6 +1405,9 @@ function Get-StartupError([string[]]$Arguments, [string]$Path, [bool]$Interactiv
     }
     if ($first) { return @{ Code = 2; Text = "Error: unknown argument '$(Remove-ControlChar $first)' (try --help)." } }
     if (-not $Interactive) { return @{ Code = 1; Text = 'Error: an interactive terminal is required.' } }
+    if (-not $Path) {
+        return @{ Code = 1; Text = 'Error: the hosts file cannot be found: SystemRoot is not set. Set CHOSTS_FILE to its path.' }
+    }
     $shown = Remove-ControlChar $Path
     if (-not [IO.File]::Exists($Path)) { return @{ Code = 1; Text = "Error: '$shown' not found." } }
     try { [IO.File]::OpenRead($Path).Dispose() }
@@ -1429,7 +1440,10 @@ function Start-Chosts([string[]]$Arguments) {
         Backup = "$path.chosts.bak"; Interrupted = $false
         Elevate = { param([string]$Cmd) Invoke-Elevated $Cmd 'runas' }
     }
-    # $S is found through the caller's scope: the block runs inside Invoke-KeyCommand.
+    # $S is found through dynamic scope: this block only runs from Invoke-KeyCommand,
+    # called by the loop below, so Start-Chosts' $S is always on the call stack.
+    # GetNewClosure would hide the script's functions (Read-Confirmation), and
+    # passing $S as an argument would change the signature of Invoke-Toggle.
     $S.Confirm = {
         param([string]$Prompt)
         $answer = Read-Confirmation $Prompt
