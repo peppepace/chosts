@@ -822,9 +822,233 @@ function Get-WriteMessage([int]$Code, [string]$Hosts) {
         17 { $why = "cannot read $file. Nothing was changed." }
         18 { $why = "cannot create the backup $bak. $file was not changed." }
         20 { $why = 'access was denied.' }
+        21 { $why = 'administrator rights could not be requested.' }
+        22 { $why = "the result of the write is unknown: check $file." }
         default { $why = "unknown error (code $Code)." }
     }
     return "write FAILED $($script:Sym.Dash) $why Your changes are still pending."
+}
+
+# Identities that may hold any right on the path: they can already change the
+# system without chosts. Compared by SID, because names are localized.
+function Get-TrustedSids() {
+    return [string[]]@(
+        'S-1-5-18',
+        'S-1-5-32-544',
+        'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464',
+        [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    )
+}
+
+# Rights, as bits, that let another user rearrange the path the elevated process
+# will follow. On the folder of the file, creating a file or a folder is enough:
+# a link or a junction planted as the backup between its removal and its
+# creation would redirect that write.
+$script:ForbiddenRights = @{
+    ancestor = 0xD0040  # Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership
+    parent   = 0xD0046  # the same, CreateFiles, CreateDirectories
+    file     = 0xD0116  # Write, Delete, ChangePermissions, TakeOwnership
+}
+
+# Why an element of the path is not safe for the elevated process, or ''.
+function Get-AclProblem([object[]]$Rules, [string]$OwnerSid, [ValidateSet('ancestor', 'parent', 'file')][string]$Role, [string[]]$TrustedSids) {
+    if ($TrustedSids -notcontains $OwnerSid) { return 'belongs to another user' }
+    $forbidden = $script:ForbiddenRights[$Role]
+    foreach ($r in $Rules) {
+        if ($r.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow) { continue }
+        # An InheritOnly entry is a template for new children: it grants nothing here.
+        if ($r.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) { continue }
+        if ($TrustedSids -contains $r.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value) { continue }
+        # Rights may come back as a raw mask: generic bits are mapped as the file
+        # system does (GENERIC_ALL to FILE_ALL_ACCESS, GENERIC_WRITE to FILE_GENERIC_WRITE).
+        $mask = [int]$r.FileSystemRights
+        if ($mask -band 0x10000000) { $mask = $mask -bor 0x1F01FF }
+        if ($mask -band 0x40000000) { $mask = $mask -bor 0x120116 }
+        if ($mask -band $forbidden) { return 'can be changed by other users' }
+    }
+    return ''
+}
+
+# Decides whether the elevated process may write the file, like sudo_path_ok in
+# the bash version: it writes wherever the path leads, so no other user may be
+# able to rearrange it (CWE-59, CWE-367). Every element from the file up to the
+# root of the volume must not be a link, must belong to a trusted identity and
+# must not give others the rights in ForbiddenRights. This is also what closes
+# the races left in the write procedure (a link swapped in after its checks).
+# Returns '' or the reason, naming the element at fault.
+function Test-ElevationPath([string]$Path, [string]$Backup) {
+    $sidType = [Security.Principal.SecurityIdentifier]
+    $trusted = Get-TrustedSids
+    try {
+        $file = [IO.Path]::GetFullPath($Path)
+        $bak = [IO.Path]::GetFullPath($Backup)
+    }
+    catch { return "the path $Path is not valid" }
+    $folder = [IO.Path]::GetDirectoryName($file)
+    # Only the folder of the file is checked for the backup.
+    if (-not [string]::Equals([IO.Path]::GetDirectoryName($bak), $folder, [StringComparison]::OrdinalIgnoreCase)) {
+        return "the backup $bak is not in the folder of the file"
+    }
+    try {
+        if ([IO.File]::GetAttributes($bak) -band [IO.FileAttributes]::ReparsePoint) { return "the backup $bak is a link" }
+    }
+    catch {
+        $b = $_.Exception.GetBaseException()
+        if (-not ($b -is [IO.FileNotFoundException] -or $b -is [IO.DirectoryNotFoundException])) {
+            return "the backup $bak cannot be checked"
+        }
+    }
+    $item = $file
+    $role = 'file'
+    while ($item) {
+        if ($role -eq 'file') { $what = "the file $item" } else { $what = "the folder $item" }
+        try { $attr = [IO.File]::GetAttributes($item) }
+        catch { return "$what cannot be checked" }
+        if ($role -eq 'file' -and ($attr -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Directory))) {
+            return "$what is a link or not a regular file"
+        }
+        if ($attr -band [IO.FileAttributes]::ReparsePoint) { return "$what is a link" }
+        try {
+            $acl = Get-Acl -LiteralPath $item -ErrorAction Stop
+            $rules = @($acl.GetAccessRules($true, $true, $sidType))
+            $owner = $acl.GetOwner($sidType)
+            if ($null -eq $owner) { return "$what cannot be checked" }
+            $why = Get-AclProblem $rules $owner.Value $role $trusted
+        }
+        catch { return "$what cannot be checked" }
+        if ($why) { return "$what $why" }
+        $item = [IO.Path]::GetDirectoryName($item)
+        if ($role -eq 'file') { $role = 'parent' } else { $role = 'ancestor' }
+    }
+    return ''
+}
+
+# A single-quoted PowerShell literal: nothing inside it is expanded. The typographic
+# single quotes count as quotes too, and are doubled as well.
+function ConvertTo-PsLiteral([string]$Text) {
+    return "'" + [Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($Text) + "'"
+}
+
+# The command for the elevated process: the same procedure text, with the paths
+# as literals. Anything but an int from the procedure becomes exit code 1, so it
+# can never pass for success.
+function New-ElevatedCommand([string]$Hosts, [string]$Backup, [string]$Temp) {
+    $text = '$c = & {' + "`n" + $script:WriteProcedure + "`n} " +
+        (ConvertTo-PsLiteral $Hosts) + ' ' + (ConvertTo-PsLiteral $Backup) + ' ' + (ConvertTo-PsLiteral $Temp) +
+        "`nif (`$c -is [int]) { exit `$c }`nexit 1"
+    return [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($text))
+}
+
+# Runs the command in a new, hidden process of the PowerShell in use, through
+# the shell with the 'runas' verb (the UAC prompt), and returns its exit code;
+# -1 if the prompt was cancelled, 21 if the process could not be started, 22 if
+# its exit code cannot be read. Process.Start is used instead of Start-Process
+# because Start-Process replaces the Win32 error with a localized message, and
+# the cancelled prompt (1223) must be told apart. $Verb is for the tests, which
+# run the same launch with 'open' (no prompt).
+function Invoke-Elevated([string]$EncodedCommand, [string]$Verb = 'runas') {
+    $si = New-Object Diagnostics.ProcessStartInfo
+    $si.FileName = (Get-Process -Id $PID).Path
+    $si.Arguments = '-NoProfile -NonInteractive -EncodedCommand ' + $EncodedCommand
+    $si.UseShellExecute = $true
+    $si.Verb = $Verb
+    $si.WindowStyle = [Diagnostics.ProcessWindowStyle]::Hidden
+    try { $p = [Diagnostics.Process]::Start($si) }
+    catch {
+        $e = $_.Exception.GetBaseException()
+        if ($e -is [ComponentModel.Win32Exception] -and $e.NativeErrorCode -eq 1223) { return -1 }
+        return 21
+    }
+    if ($null -eq $p) { return 21 }
+    try {
+        $p.WaitForExit()
+        $code = [int]$p.ExitCode
+    }
+    catch { return 22 }
+    finally { $p.Dispose() }
+    # A negative code is not one of the procedure (a crash): it must not read as -1.
+    if ($code -lt 0) { return 22 }
+    return $code
+}
+
+# The new content waits here for the elevated process. The folder does not
+# inherit from the temp folder, which may grant rights to other users: only this
+# user, SYSTEM and Administrators have access, set when it is created.
+function New-PrivateFolder([string]$Path) {
+    if (Test-Path -LiteralPath $Path) { throw "already exists: $Path" }
+    $sec = New-Object Security.AccessControl.DirectorySecurity
+    $sec.SetAccessRuleProtection($true, $false)
+    foreach ($sid in @([Security.Principal.WindowsIdentity]::GetCurrent().User.Value, 'S-1-5-18', 'S-1-5-32-544')) {
+        $id = New-Object Security.Principal.SecurityIdentifier $sid
+        $sec.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule $id, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
+    }
+    # PowerShell 7 (.NET Core) has the create-with-ACL call only as an extension method.
+    if ($PSVersionTable.PSVersion.Major -ge 6) { [IO.FileSystemAclExtensions]::Create([IO.DirectoryInfo]::new($Path), $sec) }
+    else { [void][IO.Directory]::CreateDirectory($Path, $sec) }
+}
+
+# A full path, relative paths taken from the current PowerShell location. The
+# elevated process starts in System32, so it must never get a relative one.
+function Get-FullPath([string]$Path) {
+    return [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path))
+}
+
+# Writes the pending changes (write_file in the bash version). The procedure is
+# tried in this process first; only if it is denied before touching the file,
+# and the path passes Test-ElevationPath, it runs again elevated through
+# $Elevate (Invoke-Elevated, or a fake in the tests).
+# Returns the message and, when the file was written, the document read back.
+function Write-HostsFile([hashtable]$Doc, [string]$Backup, [scriptblock]$Elevate) {
+    $n = (Get-View $Doc '').Pending
+    if ($n -eq 0) { return @{ Message = 'nothing to write'; Doc = $null } }
+    try {
+        $hosts = Get-FullPath $Doc.Path
+        $bak = Get-FullPath $Backup
+    }
+    catch { return @{ Message = (Get-WriteMessage 10 $Doc.Path); Doc = $null } }
+    $disk = $null
+    try { $disk = [IO.File]::ReadAllBytes($hosts) } catch { }
+    if ($null -eq $disk -or -not (Test-SameBytes $disk $Doc.Loaded)) {
+        return @{ Message = 'not written: the file changed on disk since it was loaded. Press r to reload (pending changes will be lost)'; Doc = $null }
+    }
+
+    [byte[]]$new = ConvertTo-HostsBytes $Doc
+    $dir = Join-Path ([IO.Path]::GetTempPath()) ('chosts.' + [IO.Path]::GetRandomFileName())
+    try {
+        try {
+            New-PrivateFolder $dir
+            $temp = Join-Path $dir 'hosts.new'
+            $fs = [IO.FileStream]::new($temp, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+            try { $fs.Write($new, 0, $new.Length) }
+            finally { $fs.Dispose() }
+        }
+        catch { return @{ Message = 'write FAILED: cannot prepare the new file'; Doc = $null } }
+
+        $rc = Invoke-WriteProcedure $hosts $bak $temp
+        if ($rc -eq 20) {
+            $why = Test-ElevationPath $hosts $bak
+            if ($why) {
+                return @{ Message = "write FAILED: administrator rights not requested $($script:Sym.Dash) $why"; Doc = $null }
+            }
+            $rc = [int](& $Elevate (New-ElevatedCommand $hosts $bak $temp))
+        }
+        if ($rc -eq -1) { return @{ Message = 'write cancelled: administrator rights were not granted'; Doc = $null } }
+        if ($rc -ne 0) { return @{ Message = (Get-WriteMessage $rc $Doc.Path); Doc = $null } }
+    }
+    finally {
+        try { if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction Stop } } catch { }
+    }
+
+    $loaded = Read-HostsDocument $hosts
+    if ($null -eq $loaded) { return @{ Message = "written, but $($Doc.Path) cannot be read back"; Doc = $null } }
+    $loaded.Path = $Doc.Path
+    # The procedure reports what it did; the bytes read back confirm it.
+    if (Test-SameBytes $new $loaded.Loaded) {
+        $name = $bak.Substring($bak.LastIndexOfAny([char[]]'\/') + 1)
+        $msg = "written $n change(s) $($script:Sym.Dash) previous version kept as $name"
+    }
+    else { $msg = "written, but the file on disk does not match: check $($Doc.Path)" }
+    return @{ Message = $msg; Doc = $loaded }
 }
 
 # ---------------- START ----------------
