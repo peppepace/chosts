@@ -100,7 +100,7 @@ function ConvertTo-HostsLine([byte[]]$Raw, [bool]$Added) {
         $main = $body.Substring(0, $hash)
         $cmt = $body.Substring($hash + 1).TrimStart($script:WsChars)
     }
-    $tok = @([regex]::Matches($main, '[^ \t\n\v\f\r]+') | ForEach-Object { $_.Value })
+    $tok = @([regex]::Matches($main, '[^ \t\n]+') | ForEach-Object { $_.Value })
     if ($tok.Count -lt 2) { return $line }
     if (-not (Test-IpAddress $tok[0])) { return $line }
     for ($i = 1; $i -lt $tok.Count; $i++) {
@@ -115,7 +115,7 @@ function ConvertTo-HostsLine([byte[]]$Raw, [bool]$Added) {
     $line.Names = Remove-ControlChar ($tok[1..($tok.Count - 1)] -join ' ')
     $line.Comment = Remove-ControlChar $cmt
     foreach ($n in $tok[1..($tok.Count - 1)]) {
-        if ($script:ProtectedNames -contains $n) { $line.Prot = $true }
+        if ($script:ProtectedNames -ccontains $n) { $line.Prot = $true }
     }
     return $line
 }
