@@ -1,31 +1,36 @@
 # chosts
 
 An interactive switchboard for the system hosts file: enable and disable its
-entries, and add new ones, from the terminal, htop style. It is a single bash script, runs on
-Linux and macOS, and works with the stock macOS bash (3.2) with no extra
-packages.
+entries, and add new ones, from the terminal, htop style. It is a single
+script: bash for Linux and macOS, PowerShell for Windows. The bash version works
+with the stock macOS bash (3.2) with no extra packages.
 
 ![chosts listing the entries of the hosts file, grouped, with one entry disabled and one added, both pending](docs/screenshot.png)
 
 ## Why
 
 Switching a hostname between your machine, a staging server and production
-usually means opening `/etc/hosts` in an editor with `sudo`, commenting one
+usually means opening `/etc/hosts` (on Windows, the hosts file in
+`System32\drivers\etc`) in an editor with administrator rights, commenting one
 line, uncommenting another and hoping not to break anything. chosts turns that
 into: move to the entry, press `Space`, press `w`.
 
-- **A single bash file, nothing to install.** Copy it and run it. All it needs
-  is bash 3.2 and the tools already on the system.
+- **A single file, nothing to install.** Copy it and run it. The bash version
+  needs only bash 3.2 and the tools already on the system; the PowerShell
+  version needs only PowerShell.
 - **It only comments and uncomments.** Disabling an entry puts a `#` in front
   of the line; enabling it removes it. You can also add a new entry. Every
   other line of the file is written back byte for byte, and nothing is ever
   deleted.
 - **Nothing is written by accident.** Changes are staged and reach the disk
   only when you press `w`. The previous version of the file is kept as a backup.
-- **No root shell.** chosts runs as your user and calls `sudo` only for the
-  single copy that replaces the file.
+- **No root shell.** chosts runs as your user. On Linux and macOS it calls
+  `sudo` only for the single copy that replaces the file; on Windows it asks
+  for administrator rights only for that write.
 
 ## Requirements
+
+On Linux and macOS (for Windows, see [Windows (PowerShell)](#windows-powershell)):
 
 - bash 3.2 or later
 - `tput` (ncurses), `cp`, `mktemp`
@@ -141,13 +146,96 @@ Entries for `localhost`, `broadcasthost` and the usual IPv6 names
 (`ip6-localhost`, `ip6-allnodes`, ...) are marked as `system`. Disabling one
 asks for confirmation, and group toggles skip them.
 
+## Windows (PowerShell)
+
+`chosts.ps1` is the same tool as a single PowerShell file, with nothing to
+install.
+
+Requirements:
+
+- Windows 11 with Windows Terminal (other terminals and Windows 10 are not
+  supported)
+- Windows PowerShell 5.1 or PowerShell 7
+
+Run it from the folder that contains the file. The execution policy differs
+from machine to machine, and a downloaded file is usually refused by the default
+one, so there are two ways to start it.
+
+**One-off, without changing any setting:**
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\chosts.ps1    # Windows PowerShell 5.1
+pwsh -ExecutionPolicy Bypass -File .\chosts.ps1          # PowerShell 7
+```
+
+`-ExecutionPolicy Bypass` applies only to that run; nothing is saved.
+
+**As `.\chosts.ps1` from an open PowerShell window**, after doing this once:
+
+```powershell
+Unblock-File .\chosts.ps1
+Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
+```
+
+`Unblock-File` removes the "downloaded from the internet" mark that Windows puts
+on the file, and `Set-ExecutionPolicy ... RemoteSigned` allows your own and
+unblocked scripts to run.
+
+`Set-ExecutionPolicy` is a **permanent** change for your user account. If a
+Group Policy sets the policy (`Get-ExecutionPolicy -List` shows `MachinePolicy`
+or `UserPolicy`), `-ExecutionPolicy Bypass` has no effect and the script must
+be allowed by whoever manages the policy.
+
+The keys, the groups, the system entries and the way entries are added are the
+same as described above. The differences from the bash version:
+
+- **File.** By default it edits `%SystemRoot%\System32\drivers\etc\hosts`. To
+  edit another file, for example a copy to try the tool on, set the variable
+  first: `$env:CHOSTS_FILE = 'C:\temp\hosts'`.
+- **Administrator rights.** chosts runs as your user and tries to write the
+  file directly. Only if Windows denies that, it asks for administrator rights
+  (the UAC prompt) for the write alone, in a short PowerShell process that
+  receives the new content. That process checks again that the file is not a
+  link and that the new content is exactly the one chosts prepared (SHA-256),
+  then writes it. If you cancel the prompt, nothing is written and the changes
+  stay pending.
+- **When administrator rights are refused.** Before asking, chosts checks the
+  path, as the bash version does for `sudo`. The file and every folder above it
+  up to the root of the drive must not be links. No one other than `SYSTEM`,
+  `Administrators`, `TrustedInstaller` and you may be able to delete, rename,
+  change the permissions of or take ownership of those folders, create files or
+  folders in the folder of the file, or write the file itself. The backup must
+  not be a link either. A file on a network share is refused. A normal
+  `C:\Windows\System32\drivers\etc\hosts` meets all of this.
+- **Read-only file.** If the hosts file or its backup is read-only, chosts
+  refuses with a clear message and does not ask for anything. It never changes
+  file attributes: clear the read-only attribute yourself and write again.
+- **Byte for byte.** The lines you do not touch are written back exactly as
+  they were: the byte order mark (BOM) if there is one, and the ending of each
+  line (CRLF, LF or a mix). Added lines are UTF-8 and end with CRLF, or with LF
+  if the file uses LF. A missing final newline is added.
+- **Temporary copy.** The new content waits in a private folder under your temp
+  folder, readable only by you, `SYSTEM` and `Administrators`. It is removed
+  after the write, whether it worked or not.
+- **Backup.** As in bash: `<file>.chosts.bak` next to the file, for example
+  `hosts.chosts.bak`.
+
 ## Notes
 
 - **Name resolution cache.** Most systems pick up a changed hosts file
   immediately. If a name still resolves to the old address on macOS, flush the
   cache with `sudo dscacheutil -flushcache; sudo killall -HUP mDNSResponder`.
-- **Large files.** The script is plain bash: files with tens of thousands of
-  lines, such as ad-blocking lists, take a long time to load.
+  On Windows the DNS Client usually notices the change at once; if not, run
+  `ipconfig /flushdns`.
+- **Windows Defender.** Microsoft Defender can flag the hosts file as
+  `SettingsModifier:Win32/HostsFileHijack` when it holds suspicious entries,
+  especially for domains Windows itself uses, and when it removes the threat
+  it resets the file to its default content. Microsoft states that the hosts
+  file is not a supported way to manage network connections. Keep the backup
+  that chosts makes, and do not point Windows or Microsoft names elsewhere.
+- **Large files.** The bash script is plain bash: files with tens of thousands
+  of lines, such as ad-blocking lists, take a long time to load. The PowerShell
+  version loads them in a few seconds.
 - **Formatting of changed lines.** A line you toggle is written as its content
   with or without a leading `# `; indentation in front of it is not kept. Lines
   you do not toggle are never reformatted.
