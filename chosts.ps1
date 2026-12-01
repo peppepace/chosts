@@ -434,6 +434,264 @@ function Remove-AddedEntry([hashtable]$Doc, [object[]]$Rows, [int]$Selected) {
     return 'new entry removed'
 }
 
+# ---------------- DRAWING ----------------
+
+$script:Esc = [string][char]27
+$script:Reset = $script:Esc + '[0m'
+$script:Bold = $script:Esc + '[1m'
+$script:Dim = $script:Esc + '[2m'
+$script:FgBlack = $script:Esc + '[30m'
+$script:FgRed = $script:Esc + '[31m'
+$script:FgGreen = $script:Esc + '[32m'
+$script:FgYellow = $script:Esc + '[33m'
+$script:FgWhite = $script:Esc + '[97m'
+$script:BgGreen = $script:Esc + '[42m'
+$script:BgCyan = $script:Esc + '[46m'
+$script:ClrEol = $script:Esc + '[K'
+# Around every screen update: autowrap off (a line that is too long is clipped
+# instead of scrolling the screen) and synchronized output (mode 2026; terminals
+# that do not know it ignore the sequence).
+$script:FrameBegin = $script:Esc + '[?2026h' + $script:Esc + '[?7l'
+$script:FrameEnd = $script:Esc + '[?7h' + $script:Esc + '[?2026l'
+$script:MsgTtl = 6
+
+# Footer entries in priority order: on narrow terminals only the first ones
+# that fit on the line are shown.
+$script:FootItems = @('?', 'Help', 'q', 'Quit', 'Space', 'Toggle', 'a', 'Add', 'w', 'Write', 'u', 'Undo', '/', 'Filter', 'r', 'Reload')
+
+# The first Count characters of Text; a negative count gives an empty string.
+function Get-Head([string]$Text, [int]$Count) {
+    if ($Count -le 0) { return '' }
+    if ($Text.Length -gt $Count) { return $Text.Substring(0, $Count) }
+    return $Text
+}
+
+# Format-Fit throws on a negative width; a column can be that narrow on a tiny terminal.
+function Format-Cell([string]$Text, [int]$Width) {
+    if ($Width -lt 0) { $Width = 0 }
+    return Format-Fit $Text $Width 'l'
+}
+
+# The footer, at most Width columns wide. While the filter or the new entry is
+# being typed it shows the input field. The typed text comes from the user, so
+# it is cleaned like the text of the file.
+function Format-Footer([hashtable]$S, [int]$Width) {
+    $sb = New-Object System.Text.StringBuilder
+    if ($S.AddEdit) {
+        # the end of the text stays visible when it is longer than the line
+        $need = [Math]::Max(1, $Width - 39)
+        $k = Remove-ControlChar ([string]$S.AddText)
+        if ($k.Length -gt $need) { $k = $k.Substring($k.Length - $need) }
+        [void]$sb.Append($script:Bold).Append(' New entry: ').Append($script:Reset).Append($k)
+        [void]$sb.Append($script:BgCyan).Append(' ').Append($script:Reset)
+        [void]$sb.Append('  ').Append($script:Dim).Append('Enter: add   ESC: cancel').Append($script:Reset)
+        return $sb.ToString()
+    }
+    if ($S.FilterEdit) {
+        $need = [Math]::Max(1, $Width - 38)
+        $k = Get-Head (Remove-ControlChar ([string]$S.Filter)) $need
+        [void]$sb.Append($script:Bold).Append(' Filter: ').Append($script:Reset).Append($k)
+        [void]$sb.Append($script:BgCyan).Append(' ').Append($script:Reset)
+        [void]$sb.Append('  ').Append($script:Dim).Append('Enter: apply   ESC: cancel').Append($script:Reset)
+        return $sb.ToString()
+    }
+    $used = 0
+    for ($i = 0; $i -lt $script:FootItems.Count; $i += 2) {
+        $k = $script:FootItems[$i]
+        $l = $script:FootItems[$i + 1]
+        $need = $k.Length + $l.Length + 3
+        if ($used + $need -gt $Width - 1) { break }
+        [void]$sb.Append($script:Bold).Append($script:FgWhite).Append($k).Append($script:Reset)
+        [void]$sb.Append($script:BgCyan).Append($script:FgBlack).Append(' ').Append($l).Append(' ').Append($script:Reset).Append(' ')
+        $used += $need
+    }
+    return $sb.ToString()
+}
+
+# The screen as one string per line, at most Height of them. It only updates
+# $S.Offset: the caller decides when a message has expired.
+function New-Frame([hashtable]$S, [int]$Width, [int]$Height, [datetime]$Now) {
+    $cols = [Math]::Max($Width, 40)
+    $visible = [Math]::Max(1, $Height - 4)
+    $view = $S.View
+    $rows = $view.Rows
+    $count = $rows.Count
+    $doc = $S.Doc
+
+    # constraints on the selection and on the scroll window
+    $selected = [int]$S.Selected
+    if ($count -gt 0) {
+        $selected = [Math]::Max(0, [Math]::Min($selected, $count - 1))
+        $offset = [int]$S.Offset
+        if ($selected -lt $offset) { $offset = $selected }
+        if ($selected -gt $offset + $visible - 1) { $offset = $selected - $visible + 1 }
+        if ($offset -lt 0) { $offset = 0 }
+    }
+    else {
+        $offset = 0
+    }
+    $S.Offset = $offset
+
+    $reset = $script:Reset
+    $bold = $script:Bold
+    $dim = $script:Dim
+    $eol = $script:ClrEol
+    $lines = New-Object 'System.Collections.Generic.List[string]'
+
+    # line 1: the counters and the file (last: its path may be long)
+    $filter = Remove-ControlChar ([string]$S.Filter)
+    $text = " chosts   Entries: $($view.Total)   On: $($view.On)   Off: $($view.Total - $view.On)"
+    if ($filter.Length -gt 0) { $text += "   Filter: $filter" }
+    $text += '   ' + (Remove-ControlChar ([string]$doc.Path))
+    $lines.Add($dim + (Get-Head $text ($cols - 1)) + $reset + $eol)
+
+    # line 2: outcome of the last action, or the add hint, or the pending changes
+    $msg = Remove-ControlChar ([string]$S.Msg)
+    if ($msg.Length -gt 0 -and ($Now - [datetime]$S.MsgTime).TotalSeconds -lt $script:MsgTtl) {
+        $lines.Add($script:FgYellow + $bold + ' ' + (Get-Head $msg ($cols - 2)) + $reset + $eol)
+    }
+    elseif ($S.AddEdit) {
+        $text = ' Type: ADDRESS name [name...] [# comment]      e.g.  127.0.0.1 app.test api.app.test'
+        $lines.Add($dim + (Get-Head $text ($cols - 1)) + $reset + $eol)
+    }
+    elseif ($view.Pending -gt 0) {
+        $text = " * $($view.Pending) pending change"
+        if ($view.Pending -gt 1) { $text += 's' }
+        $text += ' ' + $script:Sym.Dash + ' not written yet.  w: write   u: undo'
+        $lines.Add($script:FgYellow + $bold + (Get-Head $text ($cols - 1)) + $reset + $eol)
+    }
+    else {
+        $lines.Add($eol)
+    }
+
+    # column widths: state, address, names and, if there is room, comment.
+    # A row is: marker(1) state(3) ' ' address ' ' names [' ' comment]
+    $wip = [Math]::Min([int]$view.MaxIp, 39)
+    $rest = [Math]::Max(10, $cols - 6 - $wip)
+    $wn = $rest
+    $wc = 0
+    if ($view.HaveComment -and $rest - $view.MaxNames - 1 -ge 8) {
+        $wn = $view.MaxNames
+        $wc = $rest - $wn - 1
+    }
+
+    # column headers
+    $hdr = ' ' + (Format-Cell 'ST' 3) + ' ' + (Format-Cell 'ADDRESS' $wip) + ' ' + (Format-Cell 'NAMES' $wn)
+    if ($wc -gt 0) { $hdr += ' ' + (Format-Cell 'COMMENT' $wc) }
+    $lines.Add($script:BgGreen + $script:FgBlack + $bold + (Format-Cell $hdr $cols) + $reset)
+
+    # rows: group headers and entries
+    for ($i = 0; $i -lt $visible; $i++) {
+        $idx = $offset + $i
+        if ($count -eq 0 -or $idx -ge $count) {
+            if ($count -eq 0 -and $i -eq 0) {
+                if ($filter.Length -gt 0) { $text = ' No entry matches the filter.' } else { $text = ' No entries found in this file.' }
+                $lines.Add($dim + (Get-Head $text ($cols - 1)) + $reset + $eol)
+            }
+            else {
+                $lines.Add($eol)
+            }
+            continue
+        }
+        $row = $rows[$idx]
+        $isSel = ($idx -eq $selected)
+
+        if ($row.Kind -eq 'g') {
+            $title = [string]$doc.Titles[$row.Index]
+            if ($title.Length -eq 0) { $title = '(untitled)' }
+            $cell = Format-Cell (" $($script:Sym.Group) $title  ($($view.BlockOn[$row.Index])/$($view.BlockN[$row.Index]) on)") $cols
+            if ($isSel) { $lines.Add($script:BgCyan + $script:FgBlack + $bold + $cell + $reset) }
+            else { $lines.Add($bold + $cell + $reset) }
+            continue
+        }
+
+        $l = $doc.Lines[$row.Index]
+        $pend = ($l.Added -or $l.On -ne $l.Orig)
+        if ($l.On) { $st = 'on' } else { $st = 'off' }
+        # '*' = toggled, '+' = added in this session; both wait for w
+        if ($l.Added) { $mark = '+' } elseif ($pend) { $mark = '*' } else { $mark = ' ' }
+        $note = $l.Comment
+        if ($l.Prot) {
+            if ($note.Length -gt 0) { $note = 'system ' + $script:Sym.Dot + ' ' + $note } else { $note = 'system' }
+        }
+
+        if ($isSel) {
+            $r = $mark + (Format-Cell $st 3) + ' ' + (Format-Cell $l.Ip $wip) + ' ' + (Format-Cell $l.Names $wn)
+            if ($wc -gt 0) { $r += ' ' + (Format-Cell $note $wc) }
+            $lines.Add($script:BgCyan + $script:FgBlack + (Format-Cell $r $cols) + $reset)
+            continue
+        }
+
+        # An enabled entry is bright, a disabled one is dimmed; the marker and
+        # the state of a pending change are yellow.
+        if ($l.On) { $cSt = $script:FgGreen; $cIp = ''; $cNm = $bold + $script:FgWhite }
+        else { $cSt = $script:FgRed; $cIp = $dim; $cNm = $dim }
+        if ($pend) { $cSt = $bold + $script:FgYellow }
+        $sb = New-Object System.Text.StringBuilder
+        [void]$sb.Append($script:FgYellow).Append($bold).Append($mark).Append($reset)
+        [void]$sb.Append($cSt).Append((Format-Cell $st 3)).Append($reset).Append(' ')
+        [void]$sb.Append($cIp).Append((Format-Cell $l.Ip $wip)).Append($reset).Append(' ')
+        [void]$sb.Append($cNm).Append((Format-Cell $l.Names $wn)).Append($reset)
+        if ($wc -gt 0) { [void]$sb.Append(' ').Append($dim).Append((Format-Cell $note $wc)).Append($reset) }
+        [void]$sb.Append($eol)
+        $lines.Add($sb.ToString())
+    }
+
+    $lines.Add((Format-Footer $S $cols) + $eol)
+
+    if ($lines.Count -gt $Height) { $lines.RemoveRange([Math]::Max(0, $Height), $lines.Count - [Math]::Max(0, $Height)) }
+    return $lines.ToArray()
+}
+
+# The escape sequences that put only the lines that differ from the previous
+# frame on screen. Redrawing everything each time flickers.
+function Get-FrameDiff([string[]]$Lines, [string[]]$Previous) {
+    $sb = New-Object System.Text.StringBuilder
+    $prev = @($Previous)
+    for ($y = 0; $y -lt $Lines.Count; $y++) {
+        if ($y -lt $prev.Count -and $Lines[$y] -ceq $prev[$y]) { continue }
+        [void]$sb.Append($script:Esc).Append('[').Append($y + 1).Append(';1H').Append($Lines[$y])
+    }
+    if ($sb.Length -eq 0) { return '' }
+    return $script:FrameBegin + $sb.ToString() + $script:FrameEnd
+}
+
+# The help screen, one string per line.
+function Get-HelpLines([string]$Backup) {
+    $b = $script:Bold
+    $r = $script:Reset
+    $d = $script:Dim
+    $up = $script:Sym.KeyUp
+    $down = $script:Sym.KeyDown
+    return @(
+        "$b chosts $($script:Sym.Dash) keys$r",
+        '',
+        "$b Navigation$r",
+        "   $up $down  k j        previous / next row",
+        '   PgUp PgDn       page                  g G  Home End   top / bottom of the list',
+        '',
+        "$b Entries$r",
+        '   Space  Enter    enable / disable the entry (staged: marked with *)',
+        '                   on a group row: enable / disable all its entries',
+        '   a               add a new entry after the selected one (staged: marked with +)',
+        '   d               remove an entry added in this session, before it is written',
+        '   w               write the pending changes to the file',
+        '   u               undo all the pending changes',
+        '',
+        "$b View$r",
+        '   /               filter on names, addresses and comments (Enter applies, ESC clears)',
+        '   r               reload the file from disk',
+        '',
+        '   ? h             this help                 q   quit',
+        '',
+        "$d Nothing is written until you press w. The previous file is kept as$r",
+        "$d $(Remove-ControlChar $Backup)$r",
+        "$d File to edit: CHOSTS_FILE variable (default %SystemRoot%\System32\drivers\etc\hosts).$r",
+        '',
+        "$d Press any key to go back...$r"
+    )
+}
+
 # ---------------- START ----------------
 
 function Start-Chosts([object[]]$Arguments) {
