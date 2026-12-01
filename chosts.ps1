@@ -28,13 +28,18 @@ function Format-Fit([string]$Text, [int]$Width, [ValidateSet('l', 'r')][string]$
 # Compiled once: the parser runs these for every line of the file, and a
 # function call costs far more than the match on Windows PowerShell 5.1.
 $script:ControlRx = [regex]'[\u0000-\u001F\u007F\u0080-\u009F]'
-$script:TokenRx = [regex]'[^ \t\n]+'
+$script:SepChars = [char[]](' ', "`t", "`n")
 # A dotted quad with octets up to 255, or hexadecimal groups with at least two
 # colons and an optional zone (fe80::1%lo0).
-$script:IpRx = [regex]('^(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9]{1,2})(?:\.(?:25[0-5]|2[0-4][0-9]|[01]?[0-9]{1,2})){3}' +
-    '|(?=[^:]*:[^:]*:)[0-9A-Fa-f:.]+(?:%[A-Za-z0-9._-]+)?)\z')
+$ipPattern = '(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9]{1,2})(?:\.(?:25[0-5]|2[0-4][0-9]|[01]?[0-9]{1,2})){3}' +
+    '|(?=[^: \t\n]*:[^: \t\n]*:)[0-9A-Fa-f:.]+(?:%[A-Za-z0-9._-]+)?)'
 # Letters, digits, '_', '.' and '-'; it cannot start with '.' or '-'.
-$script:HostRx = [regex]'^[A-Za-z0-9_][A-Za-z0-9_.-]*\z'
+$hostPattern = '[A-Za-z0-9_][A-Za-z0-9_.-]*'
+$script:IpRx = [regex]"^$ipPattern\z"
+$script:HostRx = [regex]"^$hostPattern\z"
+# A whole entry body: an address and at least one name, split on space, tab
+# and newline; one match tells the line is an entry.
+$script:EntryRx = [regex]"^$ipPattern(?:[ \t\n]+$hostPattern)+[ \t\n]*\z"
 $script:Utf8Lenient = [Text.UTF8Encoding]::new($false, $false)
 
 # Text from the hosts file ends up on the terminal: C0, DEL and C1 controls
@@ -54,6 +59,9 @@ $script:ProtectedNames = @(
     'ip6-localnet', 'ip6-mcastprefix', 'ip6-allnodes', 'ip6-allrouters'
 )
 
+# Case-sensitive, like the -ccontains it replaces; Names is space-separated.
+$script:ProtectedRx = [regex]('(?:^| )(?:' + (($script:ProtectedNames | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')(?: |\z)')
+
 function Test-IpAddress([string]$Text) { return $script:IpRx.IsMatch($Text) }
 
 function Test-HostName([string]$Text) { return $script:HostRx.IsMatch($Text) }
@@ -72,6 +80,9 @@ function ConvertTo-HostsLineList([object[]]$Raws, [bool]$Added) {
         Raw = $null; Kind = 'o'; Orig = $false; On = $false; BodyStart = 0; HasCr = $false
         Ip = ''; Names = ''; Comment = ''; Prot = $false; Block = -1; Added = $false
     }
+    # Script variables are read once: every lookup counts at this volume.
+    $utf8 = $script:Utf8Lenient; $ws = $script:WsChars; $controlRx = $script:ControlRx
+    $entryRx = $script:EntryRx; $sep = $script:SepChars; $protectedRx = $script:ProtectedRx
     foreach ($Raw in $Raws) {
         $line = $template.PSObject.Copy()
         $line.Raw = $Raw
@@ -85,37 +96,30 @@ function ConvertTo-HostsLineList([object[]]$Raws, [bool]$Added) {
                 $len--
             }
             # Invalid bytes become U+FFFD; the bytes in Raw are never rewritten from this text.
-            $text = $script:Utf8Lenient.GetString($Raw, 0, $len)
+            $text = $utf8.GetString($Raw, 0, $len)
 
-            $body = $text.TrimStart($script:WsChars)
+            $body = $text.TrimStart($ws)
             if ($body.Length -eq 0) { break }
             $start = $text.Length - $body.Length
             $on = $true
             if ($body[0] -eq '#') {
                 $on = $false
-                $body = $body.TrimStart('#').TrimStart($script:WsChars)
+                $body = $body.TrimStart('#').TrimStart($ws)
                 $start = $text.Length - $body.Length
                 $line.Kind = 'c'
-                $line.Comment = $script:ControlRx.Replace($body.Replace("`t", ' '), '')
+                $line.Comment = $controlRx.Replace($body.Replace("`t", ' '), '')
                 if ($body.Length -eq 0) { break }
             }
 
-            $hash = $body.IndexOf('#')
+            $hash = $body.IndexOf([char]35)
             $main = $body
             $cmt = ''
             if ($hash -ge 0) {
                 $main = $body.Substring(0, $hash)
-                $cmt = $body.Substring($hash + 1).TrimStart($script:WsChars)
+                $cmt = $body.Substring($hash + 1).TrimStart($ws)
             }
-            $found = $script:TokenRx.Matches($main)
-            if ($found.Count -lt 2) { break }
-            $tok = [string[]]::new($found.Count)
-            for ($i = 0; $i -lt $tok.Length; $i++) { $tok[$i] = $found[$i].Value }
-            $valid = $script:IpRx.IsMatch($tok[0])
-            for ($i = 1; $valid -and $i -lt $tok.Length; $i++) {
-                if (-not $script:HostRx.IsMatch($tok[$i])) { $valid = $false }
-            }
-            if (-not $valid) { break }
+            if (-not $entryRx.IsMatch($main)) { break }
+            $tok = $main.Split($sep, [StringSplitOptions]::RemoveEmptyEntries)
 
             $line.Kind = 'e'
             $line.Orig = $on
@@ -123,11 +127,10 @@ function ConvertTo-HostsLineList([object[]]$Raws, [bool]$Added) {
             $line.BodyStart = $start
             # Address and names passed the checks above, so they hold no control characters.
             $line.Ip = $tok[0]
-            $line.Names = [string]::Join(' ', $tok, 1, $tok.Length - 1)
-            $line.Comment = $script:ControlRx.Replace($cmt.Replace("`t", ' '), '')
-            for ($i = 1; $i -lt $tok.Length; $i++) {
-                if ($script:ProtectedNames -ccontains $tok[$i]) { $line.Prot = $true }
-            }
+            if ($tok.Length -eq 2) { $line.Names = $tok[1] }
+            else { $line.Names = [string]::Join(' ', $tok, 1, $tok.Length - 1) }
+            if ($cmt.Length -gt 0) { $line.Comment = $controlRx.Replace($cmt.Replace("`t", ' '), '') }
+            if ($protectedRx.IsMatch($line.Names)) { $line.Prot = $true }
         } while ($false)
     }
     return , $result
@@ -254,15 +257,15 @@ function ConvertTo-HostsBytes([hashtable]$Doc) {
 
 # A new entry from "ADDRESS name [name...] [# comment]", or the reason why not.
 function New-EntryLine([string]$Text) {
-    $hash = $Text.IndexOf('#')
+    $hash = $Text.IndexOf([char]35)
     $main = $Text
     $cmt = ''
     if ($hash -ge 0) {
         $main = $Text.Substring(0, $hash)
         $cmt = $Text.Substring($hash + 1).Trim($script:WsChars)
     }
-    $tok = @($script:TokenRx.Matches($main) | ForEach-Object { $_.Value })
-    if ($tok.Count -lt 2) {
+    $tok = $main.Split($script:SepChars, [StringSplitOptions]::RemoveEmptyEntries)
+    if ($tok.Length -lt 2) {
         return @{ Line = $null; Error = 'not added: type an address followed by at least one name' }
     }
     if (-not (Test-IpAddress $tok[0])) {
@@ -295,6 +298,7 @@ function Get-View([hashtable]$Doc, [string]$Filter) {
     $blockOn = New-Object 'int[]' $Doc.Titles.Count
     $view = @{ Total = 0; On = 0; Pending = 0; MaxIp = 7; MaxNames = 9; HaveComment = $false }
     $prev = -1
+    $cmp = [StringComparison]::OrdinalIgnoreCase
     for ($i = 0; $i -lt $Doc.Lines.Count; $i++) {
         $l = $Doc.Lines[$i]
         if ($l.Kind -ne 'e') { continue }
@@ -304,7 +308,6 @@ function Get-View([hashtable]$Doc, [string]$Filter) {
         if ($l.On) { $view.On++; $blockOn[$b]++ }
         if ($l.Added -or $l.On -ne $l.Orig) { $view.Pending++ }
         if ($Filter.Length -gt 0) {
-            $cmp = [StringComparison]::OrdinalIgnoreCase
             if ($l.Names.IndexOf($Filter, $cmp) -lt 0 -and $l.Ip.IndexOf($Filter, $cmp) -lt 0 -and
                 $l.Comment.IndexOf($Filter, $cmp) -lt 0 -and $Doc.Titles[$b].IndexOf($Filter, $cmp) -lt 0) { continue }
         }
