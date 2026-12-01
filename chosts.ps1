@@ -699,7 +699,8 @@ function Get-HelpLines([string]$Backup) {
 # defined in this file. It never throws: every outcome is an exit code.
 #  0 written                       10 file missing, not a file, or a link
 # 11 backup is a link or a folder  12 file in use by another program
-# 13 I/O error                     20 access denied before the file was touched
+# 13 I/O error                     14 file is read-only
+# 20 access denied before the file was touched
 # The file is opened before the backup is made: a denied or shared open
 # leaves both the file and the old backup as they were, so 20 can be retried
 # elevated. It is then overwritten in place on that same handle, which keeps
@@ -711,7 +712,10 @@ $notFile = [IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Directory
 $stage = 'check'
 $fs = $null
 try {
-    if ([IO.File]::GetAttributes($Hosts) -band $notFile) { return 10 }
+    $attr = [IO.File]::GetAttributes($Hosts)
+    if ($attr -band $notFile) { return 10 }
+    # Read-only stops administrators too: refused here, so no UAC is asked for it.
+    if ($attr -band [IO.FileAttributes]::ReadOnly) { return 14 }
     $stage = 'temp'
     [byte[]]$new = [IO.File]::ReadAllBytes($Temp)
 
@@ -796,6 +800,7 @@ function Get-WriteMessage([int]$Code, [string]$Hosts) {
         11 { $why = "$bak is a link or a folder. Remove it and try again." }
         12 { $why = 'the file is in use by another program.' }
         13 { $why = "error while writing $file. If it is damaged, the previous version is in $bak." }
+        14 { $why = 'the file is read-only: clear its read-only attribute and try again.' }
         20 { $why = "access to $file was denied." }
         default { $why = "unknown error (code $Code)." }
     }
