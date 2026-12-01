@@ -190,6 +190,68 @@ function Read-HostsDocument([string]$Path) {
     return ConvertFrom-HostsBytes $bytes $Path
 }
 
+function Test-SameBytes([byte[]]$A, [byte[]]$B) {
+    if ($A.Length -ne $B.Length) { return $false }
+    for ($i = 0; $i -lt $A.Length; $i++) {
+        if ($A[$i] -ne $B[$i]) { return $false }
+    }
+    return $true
+}
+
+# The bytes to write for one line, without its terminator. A line whose state
+# did not change is returned exactly as it was read; a changed or added entry
+# is its body, with or without a leading "# ", and keeps its carriage return.
+function ConvertTo-LineBytes([pscustomobject]$Line) {
+    if ($Line.Kind -ne 'e') { return ,$Line.Raw }
+    if (-not $Line.Added -and $Line.On -eq $Line.Orig) { return ,$Line.Raw }
+    $end = $Line.Raw.Length
+    if ($Line.HasCr) { $end-- }
+    $out = New-Object 'System.Collections.Generic.List[byte]'
+    if (-not $Line.On) { $out.AddRange([byte[]](35, 32)) }
+    for ($i = $Line.BodyStart; $i -lt $end; $i++) { $out.Add($Line.Raw[$i]) }
+    if ($Line.HasCr) { $out.Add(13) }
+    return ,$out.ToArray()
+}
+
+# The whole file: BOM, then every line with its terminator. A line that
+# carries its CR gets a bare LF; the others, and new lines, get the file's own.
+function ConvertTo-HostsBytes([hashtable]$Doc) {
+    $out = New-Object 'System.Collections.Generic.List[byte]'
+    $out.AddRange([byte[]]$Doc.Bom)
+    foreach ($line in $Doc.Lines) {
+        $out.AddRange([byte[]](ConvertTo-LineBytes $line))
+        if ($line.HasCr) { $out.Add(10) } else { $out.AddRange([byte[]]$Doc.Eol) }
+    }
+    return ,$out.ToArray()
+}
+
+# A new entry from "ADDRESS name [name...] [# comment]", or the reason why not.
+function New-EntryLine([string]$Text) {
+    $hash = $Text.IndexOf('#')
+    $main = $Text
+    $cmt = ''
+    if ($hash -ge 0) {
+        $main = $Text.Substring(0, $hash)
+        $cmt = $Text.Substring($hash + 1).Trim($script:WsChars)
+    }
+    $tok = @([regex]::Matches($main, '[^ \t\n]+') | ForEach-Object { $_.Value })
+    if ($tok.Count -lt 2) {
+        return @{ Line = $null; Error = 'not added: type an address followed by at least one name' }
+    }
+    if (-not (Test-IpAddress $tok[0])) {
+        return @{ Line = $null; Error = "not added: '$($tok[0])' is not a valid IPv4 or IPv6 address" }
+    }
+    for ($i = 1; $i -lt $tok.Count; $i++) {
+        if (-not (Test-HostName $tok[$i])) {
+            return @{ Line = $null; Error = "not added: '$($tok[$i])' is not a valid host name" }
+        }
+    }
+    $text = $tok[0] + "`t" + ($tok[1..($tok.Count - 1)] -join ' ')
+    if ($cmt.Length -gt 0) { $text += "  # $cmt" }
+    $raw = [Text.UTF8Encoding]::new($false).GetBytes($text)
+    return @{ Line = (ConvertTo-HostsLine $raw $true); Error = '' }
+}
+
 # ---------------- START ----------------
 
 function Start-Chosts([object[]]$Arguments) {
