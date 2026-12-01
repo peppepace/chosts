@@ -446,6 +446,7 @@ $script:FgGreen = $script:Esc + '[32m'
 $script:FgYellow = $script:Esc + '[33m'
 $script:FgWhite = $script:Esc + '[97m'
 $script:BgGreen = $script:Esc + '[42m'
+$script:BgRed = $script:Esc + '[41m'
 $script:BgCyan = $script:Esc + '[46m'
 $script:ClrEol = $script:Esc + '[K'
 # Around every screen update: autowrap off (a line that is too long is clipped
@@ -1090,10 +1091,415 @@ function Invoke-HostsWrite([hashtable]$Doc, [string]$Backup, [scriptblock]$Eleva
     return @{ Message = $msg; Doc = $loaded }
 }
 
+# ---------------- TERMINAL ----------------
+
+# Saves what it changes, so Exit-Tui can put the console back as it was.
+function Enter-Tui {
+    $saved = @{ Done = $false; OutputEncoding = $null; InputEncoding = $null; TreatControlCAsInput = $null; CursorVisible = $null }
+    try { $saved.OutputEncoding = [Console]::OutputEncoding } catch { }
+    try { $saved.InputEncoding = [Console]::InputEncoding } catch { }
+    try { $saved.TreatControlCAsInput = [Console]::TreatControlCAsInput } catch { }
+    try { $saved.CursorVisible = [Console]::CursorVisible } catch { }
+    try {
+        # the symbols on screen and the accented letters typed in need UTF-8
+        $utf8 = New-Object Text.UTF8Encoding $false
+        [Console]::OutputEncoding = $utf8
+        [Console]::InputEncoding = $utf8
+        # Ctrl+C becomes a key, so the loop can exit cleanly with 130
+        [Console]::TreatControlCAsInput = $true
+        [Console]::Out.Write($script:Esc + '[?1049h' + $script:Esc + '[?25l')
+    }
+    catch {
+        Exit-Tui $saved
+        throw
+    }
+    return $saved
+}
+
+# Every step is tried on its own: one failed restore must not block the others.
+function Exit-Tui([hashtable]$Saved) {
+    if ($null -eq $Saved -or $Saved.Done) { return }
+    $Saved.Done = $true
+    try { [Console]::Out.Write($script:Esc + '[?7h' + $script:Esc + '[?2026l' + $script:Esc + '[?25h' + $script:Esc + '[?1049l') } catch { }
+    if ($null -ne $Saved.OutputEncoding) { try { [Console]::OutputEncoding = $Saved.OutputEncoding } catch { } }
+    if ($null -ne $Saved.InputEncoding) { try { [Console]::InputEncoding = $Saved.InputEncoding } catch { } }
+    if ($null -ne $Saved.TreatControlCAsInput) { try { [Console]::TreatControlCAsInput = $Saved.TreatControlCAsInput } catch { } }
+    if ($null -ne $Saved.CursorVisible) { try { [Console]::CursorVisible = $Saved.CursorVisible } catch { } }
+}
+
+function Test-InterruptKey([ConsoleKeyInfo]$Key) {
+    if ($Key.KeyChar -eq [char]3) { return $true }
+    # AltGr arrives as Ctrl+Alt: AltGr+C types a character on some layouts (Polish U+0107)
+    $ctrl = [bool]($Key.Modifiers -band [ConsoleModifiers]::Control)
+    $alt = [bool]($Key.Modifiers -band [ConsoleModifiers]::Alt)
+    return ($Key.Key -eq [ConsoleKey]::C -and $ctrl -and -not $alt)
+}
+
+# Waits until a key is available or the time is over (the loop redraws meanwhile).
+function Wait-KeyOrTimeout([int]$Milliseconds) {
+    $tick = [Diagnostics.Stopwatch]::StartNew()
+    while (-not [Console]::KeyAvailable -and $tick.ElapsedMilliseconds -lt $Milliseconds) { Start-Sleep -Milliseconds 10 }
+}
+
+# Only y / Y confirms; Ctrl+C quits like in bash (trap 'exit 130' INT).
+# Returns 'yes', 'no' or 'interrupt'.
+function Get-ConfirmationAnswer([ConsoleKeyInfo]$Key) {
+    if (Test-InterruptKey $Key) { return 'interrupt' }
+    if ($Key.KeyChar -ceq 'y' -or $Key.KeyChar -ceq 'Y') { return 'yes' }
+    return 'no'
+}
+
+# The question on a red last line, like confirm in the bash version.
+function Read-Confirmation([string]$Prompt) {
+    $w = [Console]::WindowWidth
+    $h = [Math]::Max(1, [Console]::WindowHeight)
+    $text = Get-Head " $(Remove-ControlChar $Prompt) [y/N] " $w
+    [Console]::Out.Write($script:Esc + "[$h;1H" + $script:BgRed + $script:FgWhite + $script:Bold + $text + $script:Reset + $script:ClrEol)
+    return Get-ConfirmationAnswer ([Console]::ReadKey($true))
+}
+
+# Returns the key that closed the help.
+function Show-Help([string]$Backup) {
+    [Console]::Out.Write($script:Esc + '[2J' + $script:Esc + '[H' + ((Get-HelpLines $Backup) -join "`r`n") + "`r`n")
+    return [Console]::ReadKey($true)
+}
+
+# ---------------- KEYS ----------------
+
+# Rebuilds the rows after the document or the filter changed; the selection
+# stays on its row when that row is still there.
+function Update-View([hashtable]$S) {
+    $S.View = Get-View $S.Doc $S.Filter
+    $sel = Select-Row $S.View.Rows $S.CurKey $S.Selected
+    $S.Selected = $sel.Selected
+    $S.CurKey = $sel.CurKey
+}
+
+# Like bash move_to: clamped to the rows, and the selection key follows.
+function Set-Selection([hashtable]$S, [int]$Index) {
+    $rows = @($S.View.Rows)
+    if ($Index -gt $rows.Count - 1) { $Index = $rows.Count - 1 }
+    if ($Index -lt 0) { $Index = 0 }
+    $S.Selected = $Index
+    $S.CurKey = ''
+    if ($rows.Count -gt 0) { $S.CurKey = "$($rows[$Index].Kind)$($rows[$Index].Index)" }
+}
+
+function Set-Message([hashtable]$S, [string]$Text) {
+    $S.Msg = $Text
+    $S.MsgTime = [datetime]::Now
+}
+
+# A character that can be typed into the filter or a new entry. A lone
+# surrogate would leave half a character in the text.
+function Test-TypedChar([char]$C) {
+    return $C -ne [char]0 -and -not [char]::IsControl($C) -and -not [char]::IsSurrogate($C)
+}
+
+function Test-BackspaceKey([ConsoleKeyInfo]$Key) {
+    return $Key.Key -eq [ConsoleKey]::Backspace -or $Key.KeyChar -eq [char]8 -or $Key.KeyChar -eq [char]127
+}
+
+# One key of the main loop. Returns '' to go on, 'quit', 'interrupt' (Ctrl-C,
+# also during a confirmation: exit 130) or 'help'.
+# $S.Confirm asks a question ({ param([string]$Prompt) } -> bool) and sets
+# $S.Interrupted on Ctrl-C; $S.Elevate runs the elevated write (see Write-HostsFile).
+function Invoke-KeyCommand([hashtable]$S, [ConsoleKeyInfo]$Key) {
+    $result = Invoke-Key $S $Key
+    if ($S.Interrupted) { return 'interrupt' }
+    return $result
+}
+
+function Invoke-Key([hashtable]$S, [ConsoleKeyInfo]$Key) {
+    if (Test-InterruptKey $Key) { return 'interrupt' }
+
+    # Navigation and ESC work in every mode, like the escape sequences in bash.
+    switch ($Key.Key) {
+        ([ConsoleKey]::UpArrow) { Set-Selection $S ($S.Selected - 1); return '' }
+        ([ConsoleKey]::DownArrow) { Set-Selection $S ($S.Selected + 1); return '' }
+        ([ConsoleKey]::PageUp) { Set-Selection $S ($S.Selected - 10); return '' }
+        ([ConsoleKey]::PageDown) { Set-Selection $S ($S.Selected + 10); return '' }
+        ([ConsoleKey]::Home) { Set-Selection $S 0; return '' }
+        ([ConsoleKey]::End) { Set-Selection $S (@($S.View.Rows).Count - 1); return '' }
+        ([ConsoleKey]::Escape) {
+            # cancels typing a new entry; otherwise cancels typing and clears the filter
+            if ($S.AddEdit) {
+                $S.AddEdit = $false
+                $S.AddText = ''
+                $S.Msg = ''
+            }
+            elseif ($S.FilterEdit -or $S.Filter) {
+                $S.Filter = ''
+                $S.FilterEdit = $false
+                Update-View $S
+            }
+            return ''
+        }
+    }
+
+    $c = $Key.KeyChar
+    $enter = $Key.Key -eq [ConsoleKey]::Enter
+
+    # Typing a new entry: Enter adds it if it is valid, otherwise the text stays
+    # there to be corrected.
+    if ($S.AddEdit) {
+        if ($enter) { Add-TypedEntry $S }
+        elseif (Test-BackspaceKey $Key) {
+            if ($S.AddText.Length -gt 0) { $S.AddText = $S.AddText.Substring(0, $S.AddText.Length - 1) }
+            $S.Msg = ''
+        }
+        elseif (Test-TypedChar $c) {
+            if ($S.AddText.Length -lt 200) { $S.AddText += [string]$c }
+            $S.Msg = ''
+        }
+        return ''
+    }
+
+    # Typing the filter: every key edits the text and the list is updated.
+    if ($S.FilterEdit) {
+        if ($enter) { $S.FilterEdit = $false }
+        elseif (Test-BackspaceKey $Key) {
+            if ($S.Filter.Length -gt 0) { $S.Filter = $S.Filter.Substring(0, $S.Filter.Length - 1) }
+            Update-View $S
+        }
+        elseif (Test-TypedChar $c) {
+            if ($S.Filter.Length -lt 40) { $S.Filter += [string]$c }
+            Update-View $S
+        }
+        return ''
+    }
+
+    if ($enter -or $c -eq ' ') { Invoke-ToggleKey $S; return '' }
+    $pending = $S.View.Pending
+    switch -CaseSensitive ([string]$c) {
+        'q' {
+            if ($pending -eq 0) { return 'quit' }
+            if (& $S.Confirm "Quit and lose $pending pending change(s)?") { return 'quit' }
+            return ''
+        }
+        'j' { Set-Selection $S ($S.Selected + 1) }
+        'k' { Set-Selection $S ($S.Selected - 1) }
+        'g' { Set-Selection $S 0 }
+        'G' { Set-Selection $S (@($S.View.Rows).Count - 1) }
+        'a' {
+            $S.AddEdit = $true
+            $S.AddText = ''
+            $S.Msg = ''
+        }
+        'd' { Remove-SelectedEntry $S }
+        'w' { Invoke-WriteKey $S }
+        'u' {
+            if ($pending -eq 0) { Set-Message $S 'no pending changes' }
+            elseif (& $S.Confirm "Undo $pending pending change(s)?") {
+                Undo-Changes $S.Doc
+                Update-View $S
+                Set-Message $S 'pending changes undone'
+            }
+        }
+        'r' { Invoke-ReloadKey $S }
+        '/' { $S.FilterEdit = $true }
+        '?' { return 'help' }
+        'h' { return 'help' }
+    }
+    return ''
+}
+
+function Invoke-ToggleKey([hashtable]$S) {
+    $rows = @($S.View.Rows)
+    if ($rows.Count -eq 0) { return }
+    # a new change shows the pending line at once
+    $S.Msg = ''
+    $msg = Invoke-Toggle $S.Doc $rows $S.Selected $S.Confirm
+    if ($msg) { Set-Message $S $msg }
+    Update-View $S
+}
+
+function Add-TypedEntry([hashtable]$S) {
+    $entry = New-EntryLine $S.AddText
+    if ($null -eq $entry.Line) {
+        Set-Message $S $entry.Error
+        return
+    }
+    $p = Add-Entry $S.Doc @($S.View.Rows) $S.Selected $entry.Line
+    # the new entry must be visible
+    $S.Filter = ''
+    $S.CurKey = "e$p"
+    Update-View $S
+    $S.AddEdit = $false
+    $S.AddText = ''
+    Set-Message $S "added $($entry.Line.Names) $($script:Sym.Dash) not written yet, press w"
+}
+
+function Remove-SelectedEntry([hashtable]$S) {
+    $rows = @($S.View.Rows)
+    if ($rows.Count -eq 0) { return }
+    $before = $S.Doc.Lines.Count
+    $msg = Remove-AddedEntry $S.Doc $rows $S.Selected
+    if ($S.Doc.Lines.Count -ne $before) {
+        $S.CurKey = ''
+        Update-View $S
+    }
+    Set-Message $S $msg
+}
+
+function Invoke-WriteKey([hashtable]$S) {
+    $r = Write-HostsFile $S.Doc $S.Backup $S.Elevate
+    if ($null -ne $r.Doc) {
+        $S.Doc = $r.Doc
+        Update-View $S
+    }
+    Set-Message $S $r.Message
+    # a UAC prompt may have covered the screen: every line is rewritten
+    $S.Prev = @()
+}
+
+function Invoke-ReloadKey([hashtable]$S) {
+    $pending = $S.View.Pending
+    if ($pending -gt 0 -and -not (& $S.Confirm "Reload from disk and lose $pending pending change(s)?")) { return }
+    $path = $S.Doc.Path
+    $doc = Read-HostsDocument $path
+    if ($null -eq $doc) {
+        # like bash load_file: the old lines are gone even when the read fails
+        $S.Doc = ConvertFrom-HostsBytes ([byte[]]@()) $path
+        Update-View $S
+        Set-Message $S 'reload FAILED: the file cannot be read'
+        return
+    }
+    $S.Doc = $doc
+    Update-View $S
+    Set-Message $S 'reloaded from disk'
+}
+
 # ---------------- START ----------------
 
-function Start-Chosts([object[]]$Arguments) {
-    return 0
+# The file to edit: CHOSTS_FILE, or the system hosts file. A relative path is
+# taken from the PowerShell location, which can differ from the process folder.
+function Resolve-HostsPath([string]$EnvValue, [string]$SystemRoot) {
+    if (-not $EnvValue) { return Join-Path $SystemRoot 'System32\drivers\etc\hosts' }
+    try { return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($EnvValue) }
+    catch { return $EnvValue }
+}
+
+# What stops chosts before the interface starts, checked in the order of the
+# bash version: Code is the exit code; Text is '' when it can start.
+function Get-StartupError([string[]]$Arguments, [string]$Path, [bool]$Interactive) {
+    $first = ''
+    if ($Arguments.Count -gt 0) { $first = [string]$Arguments[0] }
+    if ($first -ceq '-h' -or $first -ceq '--help') {
+        $usage = @(
+            'Usage: chosts', '',
+            'Interactive switchboard for the hosts file: Space toggles an entry,',
+            'w writes the pending changes, ? shows all the keys.', '',
+            'Environment:',
+            '  CHOSTS_FILE   file to edit (default: %SystemRoot%\System32\drivers\etc\hosts)'
+        )
+        return @{ Code = 0; Text = ($usage -join [Environment]::NewLine) }
+    }
+    if ($first) { return @{ Code = 2; Text = "Error: unknown argument '$(Remove-ControlChar $first)' (try --help)." } }
+    if (-not $Interactive) { return @{ Code = 1; Text = 'Error: an interactive terminal is required.' } }
+    $shown = Remove-ControlChar $Path
+    if (-not [IO.File]::Exists($Path)) { return @{ Code = 1; Text = "Error: '$shown' not found." } }
+    try { [IO.File]::OpenRead($Path).Dispose() }
+    catch { return @{ Code = 1; Text = "Error: '$shown' is not readable." } }
+    return @{ Code = 0; Text = '' }
+}
+
+# ---------------- MAIN LOOP ----------------
+
+function Start-Chosts([string[]]$Arguments) {
+    $path = Resolve-HostsPath ([string]$env:CHOSTS_FILE) ([string]$env:SystemRoot)
+    $interactive = -not ([Console]::IsInputRedirected -or [Console]::IsOutputRedirected)
+    $startup = Get-StartupError $Arguments $path $interactive
+    if ($startup.Text) {
+        if ($startup.Code -eq 0) { [Console]::Out.WriteLine($startup.Text) }
+        else { [Console]::Error.WriteLine($startup.Text) }
+        return $startup.Code
+    }
+    $doc = Read-HostsDocument $path
+    if ($null -eq $doc) {
+        [Console]::Error.WriteLine("Error: cannot read '$(Remove-ControlChar $path)'.")
+        return 1
+    }
+
+    # fail fast: a non-terminating error must not leave the loop half-working
+    $ErrorActionPreference = 'Stop'
+    $S = @{
+        Doc = $doc; View = $null; Selected = 0; Offset = 0; CurKey = ''; Filter = ''; FilterEdit = $false
+        AddText = ''; AddEdit = $false; Msg = ''; MsgTime = [datetime]::MinValue; Prev = @()
+        Backup = "$path.chosts.bak"; Interrupted = $false
+        Elevate = { param([string]$Cmd) Invoke-Elevated $Cmd 'runas' }
+    }
+    # $S is found through the caller's scope: the block runs inside Invoke-KeyCommand.
+    $S.Confirm = {
+        param([string]$Prompt)
+        $answer = Read-Confirmation $Prompt
+        if ($answer -eq 'interrupt') { $S.Interrupted = $true }
+        # the question used the last line
+        $S.Prev = @()
+        return $answer -eq 'yes'
+    }
+    Update-View $S
+    # Start on the first entry rather than on its group header.
+    if (@($S.View.Rows).Count -gt 1) { Set-Selection $S 1 }
+
+    $code = 0
+    $failure = $null
+    $saved = $null
+    try {
+        $saved = Enter-Tui
+        $lastW = -1
+        $lastH = -1
+        $redraw = $true
+        :main while ($true) {
+            $now = [datetime]::Now
+            $w = [Console]::WindowWidth
+            $h = [Math]::Max(1, [Console]::WindowHeight)
+            if ($w -ne $lastW -or $h -ne $lastH) {
+                # after a resize everything is rewritten
+                $S.Prev = @()
+                $lastW = $w
+                $lastH = $h
+                $redraw = $true
+            }
+            # once more when the message on the second line expires
+            if ($S.Msg -and ($now - [datetime]$S.MsgTime).TotalSeconds -ge $script:MsgTtl) {
+                $S.Msg = ''
+                $redraw = $true
+            }
+            if ($redraw) {
+                $lines = @(New-Frame $S $w $h $now)
+                $out = Get-FrameDiff $lines $S.Prev
+                if ($out) { [Console]::Out.Write($out) }
+                $S.Prev = $lines
+                $redraw = $false
+            }
+
+            # up to 100 ms for a key, then every queued key before the next draw (keys held down)
+            Wait-KeyOrTimeout 100
+            while ([Console]::KeyAvailable) {
+                $cmd = Invoke-KeyCommand $S ([Console]::ReadKey($true))
+                $redraw = $true
+                switch ($cmd) {
+                    'quit' { $code = 0; break main }
+                    'interrupt' { $code = 130; break main }
+                    'help' {
+                        $k = Show-Help $S.Backup
+                        if (Test-InterruptKey $k) { $code = 130; break main }
+                        # the help used the whole screen
+                        $S.Prev = @()
+                    }
+                }
+            }
+        }
+    }
+    catch { $failure = $_ }
+    finally { Exit-Tui $saved }
+    if ($null -ne $failure) {
+        # written after the restore, so it lands on the normal screen
+        [Console]::Error.WriteLine('Error: ' + (Remove-ControlChar $failure.Exception.Message))
+        return 1
+    }
+    return $code
 }
 
 if ($MyInvocation.InvocationName -ne '.') { exit (Start-Chosts $args) }
