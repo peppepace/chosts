@@ -701,7 +701,8 @@ function Get-HelpLines([string]$Backup) {
 # 11 backup is a link or a folder   12 file or backup in use by another program
 # 13 I/O error after the file was emptied (only the backup holds the old content)
 # 14 file is read-only              15 backup is read-only
-# 16 cannot read the new content    17 cannot read the file
+# 16 cannot read the new content, or it is not the content chosts prepared
+# 17 cannot read the file
 # 18 cannot create the backup (the file is not touched yet)
 # 20 access denied before the file was touched
 # The file is opened before the backup is made: a denied or shared open
@@ -709,7 +710,7 @@ function Get-HelpLines([string]$Backup) {
 # elevated. It is then overwritten in place on that same handle, which keeps
 # its owner, ACL and attributes, like 'cp' does in the bash version.
 $script:WriteProcedure = @'
-param([string]$Hosts, [string]$Backup, [string]$Temp)
+param([string]$Hosts, [string]$Backup, [string]$Temp, [string]$Sha256)
 $ErrorActionPreference = 'Stop'
 $notFile = [IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Directory
 $stage = 'check'
@@ -721,6 +722,13 @@ try {
     if ($attr -band [IO.FileAttributes]::ReadOnly) { return 14 }
     $stage = 'temp'
     [byte[]]$new = [IO.File]::ReadAllBytes($Temp)
+    # The path check does not cover the temp folder's path, so whoever could
+    # rearrange it could hand over other content: only the exact bytes chosts
+    # prepared are accepted, and those same bytes are written.
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $hex = [BitConverter]::ToString($sha.ComputeHash($new)).Replace('-', '') }
+    finally { $sha.Dispose() }
+    if ($hex -ne $Sha256) { return 16 }
 
     $stage = 'open'
     $fs = [IO.FileStream]::new($Hosts, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::Read)
@@ -802,8 +810,15 @@ finally {
 }
 '@
 
-function Invoke-WriteProcedure([string]$Hosts, [string]$Backup, [string]$Temp) {
-    return [int](& ([scriptblock]::Create($script:WriteProcedure)) $Hosts $Backup $Temp)
+function Invoke-WriteProcedure([string]$Hosts, [string]$Backup, [string]$Temp, [string]$Sha256) {
+    return [int](& ([scriptblock]::Create($script:WriteProcedure)) $Hosts $Backup $Temp $Sha256)
+}
+
+# The SHA-256 of the bytes as uppercase hex, the form the write procedure computes.
+function Get-Sha256Hex([byte[]]$Bytes) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { return [BitConverter]::ToString($sha.ComputeHash($Bytes)).Replace('-', '') }
+    finally { $sha.Dispose() }
 }
 
 # The status line message for a failed write (codes of the write procedure).
@@ -884,6 +899,12 @@ function Test-ElevationPath([string]$Path, [string]$Backup) {
         $bak = [IO.Path]::GetFullPath($Backup)
     }
     catch { return "the path $Path is not valid" }
+    # The trusted identities are local ones: on a share they mean nothing.
+    $drive = [regex]::Match($file, '^(?:\\\\[?.]\\)?([A-Za-z]):\\')
+    if (-not $drive.Success) { return 'the file is on a network share' }
+    try { $network = ([IO.DriveInfo]::new($drive.Groups[1].Value).DriveType -eq [IO.DriveType]::Network) }
+    catch { $network = $true }
+    if ($network) { return 'the file is on a network share' }
     $folder = [IO.Path]::GetDirectoryName($file)
     # Only the folder of the file is checked for the backup.
     if (-not [string]::Equals([IO.Path]::GetDirectoryName($bak), $folder, [StringComparison]::OrdinalIgnoreCase)) {
@@ -932,23 +953,31 @@ function ConvertTo-PsLiteral([string]$Text) {
 # The command for the elevated process: the same procedure text, with the paths
 # as literals. Anything but an int from the procedure becomes exit code 1, so it
 # can never pass for success.
-function New-ElevatedCommand([string]$Hosts, [string]$Backup, [string]$Temp) {
+function New-ElevatedCommand([string]$Hosts, [string]$Backup, [string]$Temp, [string]$Sha256) {
     $text = '$c = & {' + "`n" + $script:WriteProcedure + "`n} " +
-        (ConvertTo-PsLiteral $Hosts) + ' ' + (ConvertTo-PsLiteral $Backup) + ' ' + (ConvertTo-PsLiteral $Temp) +
-        "`nif (`$c -is [int]) { exit `$c }`nexit 1"
+        (ConvertTo-PsLiteral $Hosts) + ' ' + (ConvertTo-PsLiteral $Backup) + ' ' + (ConvertTo-PsLiteral $Temp) + ' ' +
+        (ConvertTo-PsLiteral $Sha256) + "`nif (`$c -is [int]) { exit `$c }`nexit 1"
     return [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($text))
 }
 
-# Runs the command in a new, hidden process of the PowerShell in use, through
-# the shell with the 'runas' verb (the UAC prompt), and returns its exit code;
-# -1 if the prompt was cancelled, 21 if the process could not be started, 22 if
-# its exit code cannot be read. Process.Start is used instead of Start-Process
-# because Start-Process replaces the Win32 error with a localized message, and
-# the cancelled prompt (1223) must be told apart. $Verb is for the tests, which
-# run the same launch with 'open' (no prompt).
-function Invoke-Elevated([string]$EncodedCommand, [string]$Verb = 'runas') {
+# The PowerShell executable of the edition in use, taken from its own folder
+# rather than from the host process, which may be another program hosting it.
+function Get-PowerShellExe() {
+    if ($PSVersionTable.PSEdition -eq 'Core') { return Join-Path $PSHOME 'pwsh.exe' }
+    return Join-Path $PSHOME 'powershell.exe'
+}
+
+# Runs the command in a new, hidden PowerShell process through the shell with
+# $Verb ('runas' asks for administrator rights with the UAC prompt; the tests
+# use 'open'), and returns its exit code; -1 if the prompt was cancelled, 21 if
+# the process could not be started, 22 if its exit code cannot be read.
+# Process.Start is used instead of Start-Process because Start-Process replaces
+# the Win32 error with a localized message, and the cancelled prompt (1223)
+# must be told apart.
+function Invoke-Elevated([string]$EncodedCommand, [string]$Verb) {
+    if (-not $Verb) { throw 'Invoke-Elevated: the verb is required' }
     $si = New-Object Diagnostics.ProcessStartInfo
-    $si.FileName = (Get-Process -Id $PID).Path
+    $si.FileName = Get-PowerShellExe
     $si.Arguments = '-NoProfile -NonInteractive -EncodedCommand ' + $EncodedCommand
     $si.UseShellExecute = $true
     $si.Verb = $Verb
@@ -998,7 +1027,16 @@ function Get-FullPath([string]$Path) {
 # and the path passes Test-ElevationPath, it runs again elevated through
 # $Elevate (Invoke-Elevated, or a fake in the tests).
 # Returns the message and, when the file was written, the document read back.
+# Anything unforeseen becomes a plain failure message: no exception text reaches
+# the screen, and the temp folder is removed all the same.
 function Write-HostsFile([hashtable]$Doc, [string]$Backup, [scriptblock]$Elevate) {
+    try { return Invoke-HostsWrite $Doc $Backup $Elevate }
+    catch {
+        return @{ Message = "write FAILED $($script:Sym.Dash) unexpected error. Your changes are still pending."; Doc = $null }
+    }
+}
+
+function Invoke-HostsWrite([hashtable]$Doc, [string]$Backup, [scriptblock]$Elevate) {
     $n = (Get-View $Doc '').Pending
     if ($n -eq 0) { return @{ Message = 'nothing to write'; Doc = $null } }
     try {
@@ -1024,13 +1062,14 @@ function Write-HostsFile([hashtable]$Doc, [string]$Backup, [scriptblock]$Elevate
         }
         catch { return @{ Message = 'write FAILED: cannot prepare the new file'; Doc = $null } }
 
-        $rc = Invoke-WriteProcedure $hosts $bak $temp
+        $sha = Get-Sha256Hex $new
+        $rc = Invoke-WriteProcedure $hosts $bak $temp $sha
         if ($rc -eq 20) {
             $why = Test-ElevationPath $hosts $bak
             if ($why) {
                 return @{ Message = "write FAILED: administrator rights not requested $($script:Sym.Dash) $why"; Doc = $null }
             }
-            $rc = [int](& $Elevate (New-ElevatedCommand $hosts $bak $temp))
+            $rc = [int](& $Elevate (New-ElevatedCommand $hosts $bak $temp $sha))
         }
         if ($rc -eq -1) { return @{ Message = 'write cancelled: administrator rights were not granted'; Doc = $null } }
         if ($rc -ne 0) { return @{ Message = (Get-WriteMessage $rc $Doc.Path); Doc = $null } }
