@@ -213,14 +213,23 @@ function ConvertTo-LineBytes([pscustomobject]$Line) {
     return ,$out.ToArray()
 }
 
-# The whole file: BOM, then every line with its terminator. A line that
-# carries its CR gets a bare LF; the others, and new lines, get the file's own.
+# The whole file: BOM, then every line with its terminator. A loaded line keeps
+# its own ending (its CR is already in Raw), so only the last loaded line of a
+# file without a final LF, and the added lines, take the file's ending.
 function ConvertTo-HostsBytes([hashtable]$Doc) {
+    $lastLoaded = -1
+    for ($i = 0; $i -lt $Doc.Lines.Count; $i++) {
+        if (-not $Doc.Lines[$i].Added) { $lastLoaded = $i }
+    }
+    $loaded = [byte[]]$Doc.Loaded
+    $noFinalLf = $loaded.Length -gt 0 -and $loaded[$loaded.Length - 1] -ne 10
     $out = New-Object 'System.Collections.Generic.List[byte]'
     $out.AddRange([byte[]]$Doc.Bom)
-    foreach ($line in $Doc.Lines) {
+    for ($i = 0; $i -lt $Doc.Lines.Count; $i++) {
+        $line = $Doc.Lines[$i]
         $out.AddRange([byte[]](ConvertTo-LineBytes $line))
-        if ($line.HasCr) { $out.Add(10) } else { $out.AddRange([byte[]]$Doc.Eol) }
+        $ownEnding = -not $line.Added -and -not ($i -eq $lastLoaded -and $noFinalLf -and -not $line.HasCr)
+        if ($ownEnding) { $out.Add(10) } else { $out.AddRange([byte[]]$Doc.Eol) }
     }
     return ,$out.ToArray()
 }
