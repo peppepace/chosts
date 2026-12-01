@@ -145,7 +145,9 @@ function ConvertTo-HostsLineList([object[]]$Raws, [bool]$Added) {
             $line.Ip = $tok[0]
             if ($tok.Length -eq 2) { $line.Names = $tok[1] }
             else { $line.Names = [string]::Join(' ', $tok, 1, $tok.Length - 1) }
+            # a disabled entry first got its whole body as a comment text: reassign it
             if ($cmt.Length -gt 0) { $line.Comment = $controlRx.Replace($cmt.Replace("`t", ' '), '') }
+            else { $line.Comment = '' }
             if ($protectedRx.IsMatch($line.Names)) { $line.Prot = $true }
         } while ($false)
     }
