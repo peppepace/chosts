@@ -50,6 +50,28 @@ function Remove-ControlChar([string]$Text) {
 
 # ---------------- THE FILE ----------------
 
+# A line of the file. A class, not a custom object: creating and updating
+# 20,000 of them is several times faster.
+class HostsLine {
+    [byte[]]$Raw
+    [string]$Kind = 'o'
+    [bool]$Orig
+    [bool]$On
+    [int]$BodyStart
+    [bool]$HasCr
+    [string]$Ip = ''
+    [string]$Names = ''
+    [string]$Comment = ''
+    [bool]$Prot
+    [int]$Block = -1
+    [bool]$Added
+
+    HostsLine([byte[]]$Raw, [bool]$Added) {
+        $this.Raw = $Raw
+        $this.Added = $Added
+    }
+}
+
 # Same as the bash [[:space:]] set for ASCII text.
 $script:WsChars = [char[]](' ', "`t", "`n", "`v", "`f", "`r")
 
@@ -75,18 +97,12 @@ function Test-HostName([string]$Text) { return $script:HostRx.IsMatch($Text) }
 # line on Windows PowerShell 5.1, and a hosts file can have tens of thousands.
 function ConvertTo-HostsLineList([object[]]$Raws, [bool]$Added) {
     $result = New-Object 'System.Collections.Generic.List[object]'
-    # Copying a template is cheaper than building the object from a literal.
-    $template = [pscustomobject]@{
-        Raw = $null; Kind = 'o'; Orig = $false; On = $false; BodyStart = 0; HasCr = $false
-        Ip = ''; Names = ''; Comment = ''; Prot = $false; Block = -1; Added = $false
-    }
     # Script variables are read once: every lookup counts at this volume.
     $utf8 = $script:Utf8Lenient; $ws = $script:WsChars; $controlRx = $script:ControlRx
     $entryRx = $script:EntryRx; $sep = $script:SepChars; $protectedRx = $script:ProtectedRx
     foreach ($Raw in $Raws) {
-        $line = $template.PSObject.Copy()
-        $line.Raw = $Raw
-        $line.Added = $Added
+        $line = [HostsLine]::new($Raw, $Added)
+
         $result.Add($line)
         # "break" leaves this one-pass loop: the line is left as classified so far.
         do {
@@ -222,7 +238,7 @@ function Test-SameBytes([byte[]]$A, [byte[]]$B) {
 # The bytes to write for one line, without its terminator. A line whose state
 # did not change is returned exactly as it was read; a changed or added entry
 # is its body, with or without a leading "# ", and keeps its carriage return.
-function ConvertTo-LineBytes([pscustomobject]$Line) {
+function ConvertTo-LineBytes([object]$Line) {
     if ($Line.Kind -ne 'e') { return ,$Line.Raw }
     if (-not $Line.Added -and $Line.On -eq $Line.Orig) { return ,$Line.Raw }
     $end = $Line.Raw.Length
@@ -384,7 +400,7 @@ function Undo-Changes([hashtable]$Doc) {
 # Inserts the line after the selected entry, or at the end of the selected
 # group so that it joins that group; at the end of the file if the list is
 # empty. Returns the index of the new line.
-function Add-Entry([hashtable]$Doc, [object[]]$Rows, [int]$Selected, [pscustomobject]$Line) {
+function Add-Entry([hashtable]$Doc, [object[]]$Rows, [int]$Selected, [object]$Line) {
     $p = $Doc.Lines.Count
     if ($Rows.Count -gt 0) {
         $row = $Rows[$Selected]
