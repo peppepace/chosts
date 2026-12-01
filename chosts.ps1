@@ -25,11 +25,22 @@ function Format-Fit([string]$Text, [int]$Width, [ValidateSet('l', 'r')][string]$
     return $Text.PadRight($Width)
 }
 
+# Compiled once: the parser runs these for every line of the file, and a
+# function call costs far more than the match on Windows PowerShell 5.1.
+$script:ControlRx = [regex]'[\u0000-\u001F\u007F\u0080-\u009F]'
+$script:TokenRx = [regex]'[^ \t\n]+'
+# A dotted quad with octets up to 255, or hexadecimal groups with at least two
+# colons and an optional zone (fe80::1%lo0).
+$script:IpRx = [regex]('^(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9]{1,2})(?:\.(?:25[0-5]|2[0-4][0-9]|[01]?[0-9]{1,2})){3}' +
+    '|(?=[^:]*:[^:]*:)[0-9A-Fa-f:.]+(?:%[A-Za-z0-9._-]+)?)\z')
+# Letters, digits, '_', '.' and '-'; it cannot start with '.' or '-'.
+$script:HostRx = [regex]'^[A-Za-z0-9_][A-Za-z0-9_.-]*\z'
+$script:Utf8Lenient = [Text.UTF8Encoding]::new($false, $false)
+
 # Text from the hosts file ends up on the terminal: C0, DEL and C1 controls
 # could drive it (escape sequences), so they are dropped; TAB becomes a space.
 function Remove-ControlChar([string]$Text) {
-    $t = $Text.Replace("`t", ' ')
-    return [regex]::Replace($t, '[\u0000-\u001F\u007F\u0080-\u009F]', '')
+    return $script:ControlRx.Replace($Text.Replace("`t", ' '), '')
 }
 
 # ---------------- THE FILE ----------------
@@ -43,81 +54,87 @@ $script:ProtectedNames = @(
     'ip6-localnet', 'ip6-mcastprefix', 'ip6-allnodes', 'ip6-allrouters'
 )
 
-# A dotted quad with octets up to 255, or hexadecimal groups with at least two
-# colons and an optional zone (fe80::1%lo0).
-function Test-IpAddress([string]$Text) {
-    $m = [regex]::Match($Text, '^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\z')
-    if ($m.Success) {
-        for ($i = 1; $i -le 4; $i++) {
-            if ([int]$m.Groups[$i].Value -gt 255) { return $false }
-        }
-        return $true
-    }
-    if (-not [regex]::IsMatch($Text, '^[0-9A-Fa-f:.]+(%[A-Za-z0-9._-]+)?\z')) { return $false }
-    return ($Text.Split(':').Count - 1) -ge 2
-}
+function Test-IpAddress([string]$Text) { return $script:IpRx.IsMatch($Text) }
 
-# Letters, digits, '_', '.' and '-'; it cannot start with '.' or '-'.
-function Test-HostName([string]$Text) {
-    return [regex]::IsMatch($Text, '^[A-Za-z0-9_][A-Za-z0-9_.-]*\z')
-}
+function Test-HostName([string]$Text) { return $script:HostRx.IsMatch($Text) }
 
-# Classifies one line, given as bytes without the final LF:
+# Classifies lines, each given as bytes without the final LF:
 #   "1.2.3.4 name [name...] [# comment]"   -> enabled entry
 #   "# 1.2.3.4 name [name...]"             -> disabled entry
 #   any other comment                      -> comment (a possible group title)
 #   anything else (blank, unparsable)      -> left alone
+# One call for the whole list: a function call costs more than the parsing of a
+# line on Windows PowerShell 5.1, and a hosts file can have tens of thousands.
+function ConvertTo-HostsLineList([object[]]$Raws, [bool]$Added) {
+    $result = New-Object 'System.Collections.Generic.List[object]'
+    # Copying a template is cheaper than building the object from a literal.
+    $template = [pscustomobject]@{
+        Raw = $null; Kind = 'o'; Orig = $false; On = $false; BodyStart = 0; HasCr = $false
+        Ip = ''; Names = ''; Comment = ''; Prot = $false; Block = -1; Added = $false
+    }
+    foreach ($Raw in $Raws) {
+        $line = $template.PSObject.Copy()
+        $line.Raw = $Raw
+        $line.Added = $Added
+        $result.Add($line)
+        # "break" leaves this one-pass loop: the line is left as classified so far.
+        do {
+            $len = $Raw.Length
+            if ($len -gt 0 -and $Raw[$len - 1] -eq 13) {
+                $line.HasCr = $true
+                $len--
+            }
+            # Invalid bytes become U+FFFD; the bytes in Raw are never rewritten from this text.
+            $text = $script:Utf8Lenient.GetString($Raw, 0, $len)
+
+            $body = $text.TrimStart($script:WsChars)
+            if ($body.Length -eq 0) { break }
+            $start = $text.Length - $body.Length
+            $on = $true
+            if ($body[0] -eq '#') {
+                $on = $false
+                $body = $body.TrimStart('#').TrimStart($script:WsChars)
+                $start = $text.Length - $body.Length
+                $line.Kind = 'c'
+                $line.Comment = $script:ControlRx.Replace($body.Replace("`t", ' '), '')
+                if ($body.Length -eq 0) { break }
+            }
+
+            $hash = $body.IndexOf('#')
+            $main = $body
+            $cmt = ''
+            if ($hash -ge 0) {
+                $main = $body.Substring(0, $hash)
+                $cmt = $body.Substring($hash + 1).TrimStart($script:WsChars)
+            }
+            $found = $script:TokenRx.Matches($main)
+            if ($found.Count -lt 2) { break }
+            $tok = [string[]]::new($found.Count)
+            for ($i = 0; $i -lt $tok.Length; $i++) { $tok[$i] = $found[$i].Value }
+            $valid = $script:IpRx.IsMatch($tok[0])
+            for ($i = 1; $valid -and $i -lt $tok.Length; $i++) {
+                if (-not $script:HostRx.IsMatch($tok[$i])) { $valid = $false }
+            }
+            if (-not $valid) { break }
+
+            $line.Kind = 'e'
+            $line.Orig = $on
+            $line.On = $on
+            $line.BodyStart = $start
+            # Address and names passed the checks above, so they hold no control characters.
+            $line.Ip = $tok[0]
+            $line.Names = [string]::Join(' ', $tok, 1, $tok.Length - 1)
+            $line.Comment = $script:ControlRx.Replace($cmt.Replace("`t", ' '), '')
+            for ($i = 1; $i -lt $tok.Length; $i++) {
+                if ($script:ProtectedNames -ccontains $tok[$i]) { $line.Prot = $true }
+            }
+        } while ($false)
+    }
+    return , $result
+}
+
 function ConvertTo-HostsLine([byte[]]$Raw, [bool]$Added) {
-    $line = [pscustomobject]@{
-        Raw = $Raw; Kind = 'o'; Orig = $false; On = $false; BodyStart = 0; HasCr = $false
-        Ip = ''; Names = ''; Comment = ''; Prot = $false; Block = -1; Added = $Added
-    }
-    $len = $Raw.Length
-    if ($len -gt 0 -and $Raw[$len - 1] -eq 13) {
-        $line.HasCr = $true
-        $len--
-    }
-    # Invalid bytes become U+FFFD; the bytes in Raw are never rewritten from this text.
-    $text = [Text.UTF8Encoding]::new($false, $false).GetString($Raw, 0, $len)
-
-    $body = $text.TrimStart($script:WsChars)
-    if ($body.Length -eq 0) { return $line }
-    $start = $text.Length - $body.Length
-    $on = $true
-    if ($body[0] -eq '#') {
-        $on = $false
-        $body = $body.TrimStart('#').TrimStart($script:WsChars)
-        $start = $text.Length - $body.Length
-        $line.Kind = 'c'
-        $line.Comment = Remove-ControlChar $body
-        if ($body.Length -eq 0) { return $line }
-    }
-
-    $hash = $body.IndexOf('#')
-    $main = $body
-    $cmt = ''
-    if ($hash -ge 0) {
-        $main = $body.Substring(0, $hash)
-        $cmt = $body.Substring($hash + 1).TrimStart($script:WsChars)
-    }
-    $tok = @([regex]::Matches($main, '[^ \t\n]+') | ForEach-Object { $_.Value })
-    if ($tok.Count -lt 2) { return $line }
-    if (-not (Test-IpAddress $tok[0])) { return $line }
-    for ($i = 1; $i -lt $tok.Count; $i++) {
-        if (-not (Test-HostName $tok[$i])) { return $line }
-    }
-
-    $line.Kind = 'e'
-    $line.Orig = $on
-    $line.On = $on
-    $line.BodyStart = $start
-    $line.Ip = Remove-ControlChar $tok[0]
-    $line.Names = Remove-ControlChar ($tok[1..($tok.Count - 1)] -join ' ')
-    $line.Comment = Remove-ControlChar $cmt
-    foreach ($n in $tok[1..($tok.Count - 1)]) {
-        if ($script:ProtectedNames -ccontains $n) { $line.Prot = $true }
-    }
-    return $line
+    return (ConvertTo-HostsLineList @(, $Raw) $Added)[0]
 }
 
 # Groups: a run of consecutive entries. Its title is the first comment with
@@ -168,15 +185,16 @@ function ConvertFrom-HostsBytes([byte[]]$Bytes, [string]$Path) {
         $bom = [byte[]]$Bytes[0..2]
         $pos = 3
     }
-    $lines = New-Object 'System.Collections.Generic.List[object]'
+    $raws = New-Object 'System.Collections.Generic.List[object]'
     while ($pos -lt $Bytes.Length) {
         $end = [Array]::IndexOf($Bytes, [byte]10, $pos)
         if ($end -lt 0) { $end = $Bytes.Length }
-        $raw = New-Object byte[] ($end - $pos)
+        $raw = [byte[]]::new($end - $pos)
         [Array]::Copy($Bytes, $pos, $raw, 0, $raw.Length)
-        $lines.Add((ConvertTo-HostsLine $raw $false))
+        $raws.Add($raw)
         $pos = $end + 1
     }
+    $lines = ConvertTo-HostsLineList $raws.ToArray() $false
     # An empty file gets the Windows convention.
     if ($lines.Count -eq 0 -or $lines[0].HasCr) { $eol = [byte[]](13, 10) } else { $eol = [byte[]](10) }
     $titles = Update-Blocks $lines
@@ -243,7 +261,7 @@ function New-EntryLine([string]$Text) {
         $main = $Text.Substring(0, $hash)
         $cmt = $Text.Substring($hash + 1).Trim($script:WsChars)
     }
-    $tok = @([regex]::Matches($main, '[^ \t\n]+') | ForEach-Object { $_.Value })
+    $tok = @($script:TokenRx.Matches($main) | ForEach-Object { $_.Value })
     if ($tok.Count -lt 2) {
         return @{ Line = $null; Error = 'not added: type an address followed by at least one name' }
     }
@@ -259,6 +277,140 @@ function New-EntryLine([string]$Text) {
     if ($cmt.Length -gt 0) { $text += "  # $cmt" }
     $raw = [Text.UTF8Encoding]::new($false).GetBytes($text)
     return @{ Line = (ConvertTo-HostsLine $raw $true); Error = '' }
+}
+
+# ---------------- THE LIST ----------------
+
+# Parses the groups again after lines were added or removed. The state of each
+# entry lives in its line, so it is kept as it is.
+function Update-Titles([hashtable]$Doc) {
+    $Doc.Titles = Update-Blocks $Doc.Lines
+}
+
+# The rows on screen: every group with at least one entry passing the filter
+# gets a header row followed by those entries. The counters ignore the filter.
+function Get-View([hashtable]$Doc, [string]$Filter) {
+    $rows = New-Object 'System.Collections.Generic.List[object]'
+    $blockN = New-Object 'int[]' $Doc.Titles.Count
+    $blockOn = New-Object 'int[]' $Doc.Titles.Count
+    $view = @{ Total = 0; On = 0; Pending = 0; MaxIp = 7; MaxNames = 9; HaveComment = $false }
+    $prev = -1
+    for ($i = 0; $i -lt $Doc.Lines.Count; $i++) {
+        $l = $Doc.Lines[$i]
+        if ($l.Kind -ne 'e') { continue }
+        $b = $l.Block
+        $view.Total++
+        $blockN[$b]++
+        if ($l.On) { $view.On++; $blockOn[$b]++ }
+        if ($l.Added -or $l.On -ne $l.Orig) { $view.Pending++ }
+        if ($Filter.Length -gt 0) {
+            $cmp = [StringComparison]::OrdinalIgnoreCase
+            if ($l.Names.IndexOf($Filter, $cmp) -lt 0 -and $l.Ip.IndexOf($Filter, $cmp) -lt 0 -and
+                $l.Comment.IndexOf($Filter, $cmp) -lt 0 -and $Doc.Titles[$b].IndexOf($Filter, $cmp) -lt 0) { continue }
+        }
+        if ($b -ne $prev) {
+            $rows.Add(@{ Kind = 'g'; Index = $b })
+            $prev = $b
+        }
+        $rows.Add(@{ Kind = 'e'; Index = $i })
+        if ($l.Ip.Length -gt $view.MaxIp) { $view.MaxIp = $l.Ip.Length }
+        if ($l.Names.Length -gt $view.MaxNames) { $view.MaxNames = $l.Names.Length }
+        if ($l.Comment.Length -gt 0 -or $l.Prot) { $view.HaveComment = $true }
+    }
+    $view.Rows = $rows.ToArray()
+    $view.BlockN = $blockN
+    $view.BlockOn = $blockOn
+    return $view
+}
+
+# The selection follows the row it was on (its key), not its position.
+function Select-Row([object[]]$Rows, [string]$CurKey, [int]$Selected) {
+    $found = $false
+    if ($CurKey.Length -gt 0) {
+        for ($k = 0; $k -lt $Rows.Count; $k++) {
+            if ("$($Rows[$k].Kind)$($Rows[$k].Index)" -ceq $CurKey) { $Selected = $k; $found = $true; break }
+        }
+    }
+    if ($Selected -gt $Rows.Count - 1) { $Selected = $Rows.Count - 1 }
+    if ($Selected -lt 0) { $Selected = 0 }
+    if (-not $found) {
+        $CurKey = ''
+        if ($Rows.Count -gt 0) { $CurKey = "$($Rows[$Selected].Kind)$($Rows[$Selected].Index)" }
+    }
+    return @{ Selected = $Selected; CurKey = $CurKey }
+}
+
+# ---------------- ACTIONS ----------------
+
+# On an entry: flips it. On a group row: acts on the entries of the group that
+# are on screen (those passing the filter), system entries excluded; if any of
+# them is on they are all turned off, otherwise all on. Returns a message or ''.
+function Invoke-Toggle([hashtable]$Doc, [object[]]$Rows, [int]$Selected, [scriptblock]$Confirm) {
+    if ($Rows.Count -eq 0) { return '' }
+    $row = $Rows[$Selected]
+    if ($row.Kind -eq 'e') {
+        $l = $Doc.Lines[$row.Index]
+        if ($l.Prot -and $l.On) {
+            if (-not (& $Confirm "'$($l.Names)' is a system entry: disable it anyway?")) { return '' }
+        }
+        $l.On = -not $l.On
+        return ''
+    }
+    $members = New-Object 'System.Collections.Generic.List[object]'
+    $any = $false
+    foreach ($r in $Rows) {
+        if ($r.Kind -ne 'e') { continue }
+        $l = $Doc.Lines[$r.Index]
+        if ($l.Block -eq $row.Index -and -not $l.Prot) {
+            $members.Add($l)
+            if ($l.On) { $any = $true }
+        }
+    }
+    foreach ($l in $members) { $l.On = -not $any }
+    if ($members.Count -eq 0) { return 'this group has only system entries: toggle them one by one' }
+    return ''
+}
+
+# Drops the added lines and puts every entry back to its state on disk.
+function Undo-Changes([hashtable]$Doc) {
+    [void]$Doc.Lines.RemoveAll([Predicate[object]]{ param($l) $l.Added })
+    foreach ($l in $Doc.Lines) { $l.On = $l.Orig }
+    Update-Titles $Doc
+}
+
+# Inserts the line after the selected entry, or at the end of the selected
+# group so that it joins that group; at the end of the file if the list is
+# empty. Returns the index of the new line.
+function Add-Entry([hashtable]$Doc, [object[]]$Rows, [int]$Selected, [pscustomobject]$Line) {
+    $p = $Doc.Lines.Count
+    if ($Rows.Count -gt 0) {
+        $row = $Rows[$Selected]
+        if ($row.Kind -eq 'e') {
+            $p = $row.Index + 1
+        }
+        else {
+            for ($i = 0; $i -lt $Doc.Lines.Count; $i++) {
+                $l = $Doc.Lines[$i]
+                if ($l.Kind -eq 'e' -and $l.Block -eq $row.Index) { $p = $i + 1 }
+            }
+        }
+    }
+    $Doc.Lines.Insert($p, $Line)
+    Update-Titles $Doc
+    return $p
+}
+
+# Removes the selected entry, but only if it was added in this session. Entries
+# already in the file are never deleted: they are disabled instead.
+function Remove-AddedEntry([hashtable]$Doc, [object[]]$Rows, [int]$Selected) {
+    if ($Rows.Count -eq 0) { return '' }
+    $row = $Rows[$Selected]
+    if ($row.Kind -ne 'e' -or -not $Doc.Lines[$row.Index].Added) {
+        return 'only entries added in this session (marked +) can be removed: disable this one instead'
+    }
+    $Doc.Lines.RemoveAt($row.Index)
+    Update-Titles $Doc
+    return 'new entry removed'
 }
 
 # ---------------- START ----------------
