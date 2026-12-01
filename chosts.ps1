@@ -697,9 +697,12 @@ function Get-HelpLines([string]$Backup) {
 # The single write procedure. It is kept as text because the same text also runs
 # in the elevated process (via -EncodedCommand), so it must not use anything
 # defined in this file. It never throws: every outcome is an exit code.
-#  0 written                       10 file missing, not a file, or a link
-# 11 backup is a link or a folder  12 file in use by another program
-# 13 I/O error                     14 file is read-only
+#  0 written                        10 file missing, not a file, or a link
+# 11 backup is a link or a folder   12 file or backup in use by another program
+# 13 I/O error after the file was emptied (only the backup holds the old content)
+# 14 file is read-only              15 backup is read-only
+# 16 cannot read the new content    17 cannot read the file
+# 18 cannot create the backup (the file is not touched yet)
 # 20 access denied before the file was touched
 # The file is opened before the backup is made: a denied or shared open
 # leaves both the file and the old backup as they were, so 20 can be retried
@@ -721,20 +724,24 @@ try {
 
     $stage = 'open'
     $fs = [IO.FileStream]::new($Hosts, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::Read)
-    # Checked again now that it is open: a link put in its place after the
-    # first check would have been followed by the open. Nothing is touched yet.
+    # Checked again now that it is open. This reads the path again, so it only
+    # narrows the race with a link swapped in after the first check; what stops
+    # untrusted users from rearranging the path is the check made before
+    # elevation (D2). Nothing is touched yet.
     if ([IO.File]::GetAttributes($Hosts) -band $notFile) { return 10 }
 
-    $stage = 'backup'
+    $stage = 'read'
     # The old content is read through the open handle, so the backup holds
     # exactly the bytes about to be replaced (FileShare.Read keeps writers out).
     [byte[]]$old = New-Object byte[] $fs.Length
     $got = 0
     while ($got -lt $old.Length) {
         $n = $fs.Read($old, $got, $old.Length - $got)
-        if ($n -le 0) { return 13 }
+        if ($n -le 0) { return 17 }
         $got += $n
     }
+
+    $stage = 'backup'
     $battr = $null
     try { $battr = [IO.File]::GetAttributes($Backup) }
     catch {
@@ -743,9 +750,12 @@ try {
     }
     if ($null -ne $battr) {
         if ($battr -band $notFile) { return 11 }
+        if ($battr -band [IO.FileAttributes]::ReadOnly) { return 15 }
         [IO.File]::Delete($Backup)
     }
-    # CreateNew never writes through an object that is already there (set -C).
+    # CreateNew refuses a file or folder already there, like set -C, but it
+    # follows a dangling link planted between Delete and CreateNew: the path
+    # check before elevation (D2) is what keeps untrusted users out.
     $bs = [IO.FileStream]::new($Backup, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
     try {
         $bs.Write($old, 0, $old.Length)
@@ -768,17 +778,23 @@ catch {
         $e -is [NotSupportedException] -or $e -is [IO.PathTooLongException]
     # 0x80070020 sharing violation, 0x80070021 lock violation
     $shared = $e -is [IO.IOException] -and ($e.HResult -eq -2147024864 -or $e.HResult -eq -2147024863)
-    if ($stage -eq 'check') {
-        if ($denied) { return 20 }
-        return 10
+    # Only a failure in the 'write' stage can have changed the file.
+    switch ($stage) {
+        'check' { if ($denied) { return 20 }; return 10 }
+        'temp' { return 16 }
+        'open' {
+            if ($denied) { return 20 }
+            if ($shared) { return 12 }
+            if ($missing) { return 10 }
+            return 17
+        }
+        'read' { return 17 }
+        'backup' {
+            if ($denied) { return 20 }
+            if ($shared) { return 12 }
+            return 18
+        }
     }
-    if ($stage -eq 'open') {
-        if ($denied) { return 20 }
-        if ($shared) { return 12 }
-        if ($missing) { return 10 }
-        return 13
-    }
-    if ($stage -eq 'backup' -and $denied) { return 20 }
     return 13
 }
 finally {
@@ -798,10 +814,14 @@ function Get-WriteMessage([int]$Code, [string]$Hosts) {
     switch ($Code) {
         10 { $why = "$file is missing, is not a regular file, or is a link." }
         11 { $why = "$bak is a link or a folder. Remove it and try again." }
-        12 { $why = 'the file is in use by another program.' }
+        12 { $why = 'the file or its backup is in use by another program.' }
         13 { $why = "error while writing $file. If it is damaged, the previous version is in $bak." }
         14 { $why = 'the file is read-only: clear its read-only attribute and try again.' }
-        20 { $why = "access to $file was denied." }
+        15 { $why = "the backup $bak is read-only: clear its read-only attribute and try again." }
+        16 { $why = 'cannot read the new content. Nothing was changed.' }
+        17 { $why = "cannot read $file. Nothing was changed." }
+        18 { $why = "cannot create the backup $bak. $file was not changed." }
+        20 { $why = 'access was denied.' }
         default { $why = "unknown error (code $Code)." }
     }
     return "write FAILED $($script:Sym.Dash) $why Your changes are still pending."
