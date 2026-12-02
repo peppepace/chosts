@@ -18,13 +18,6 @@ $script:Sym = @{
 
 # ---------------- UTILITIES ----------------
 
-# Truncates or pads Text to exactly Width characters.
-function Format-Fit([string]$Text, [int]$Width, [ValidateSet('l', 'r')][string]$Align) {
-    if ($Text.Length -gt $Width) { $Text = $Text.Substring(0, $Width) }
-    if ($Align -eq 'r') { return $Text.PadLeft($Width) }
-    return $Text.PadRight($Width)
-}
-
 # Compiled once: the parser runs these for every line of the file, and a
 # function call costs far more than the match on Windows PowerShell 5.1.
 $script:ControlRx = [regex]'[\u0000-\u001F\u007F\u0080-\u009F]'
@@ -46,6 +39,12 @@ $script:Utf8Lenient = [Text.UTF8Encoding]::new($false, $false)
 # could drive it (escape sequences), so they are dropped; TAB becomes a space.
 function Remove-ControlChar([string]$Text) {
     return $script:ControlRx.Replace($Text.Replace("`t", ' '), '')
+}
+
+# The last element of a path, for messages. Split by hand: GetFileName throws
+# on characters that are invalid in a path (Windows PowerShell 5.1).
+function Get-FileName([string]$Path) {
+    return $Path.Substring($Path.LastIndexOfAny([char[]]'\/') + 1)
 }
 
 # ---------------- THE FILE ----------------
@@ -229,6 +228,20 @@ function Read-HostsDocument([string]$Path) {
     return ConvertFrom-HostsBytes $bytes $Path
 }
 
+# The file read again, like load_file in the bash version: when it cannot be
+# read, the old lines are dropped all the same and the document is empty.
+# Read tells which of the two happened.
+function Get-ReloadedDocument([string]$Path) {
+    $doc = Read-HostsDocument $Path
+    if ($null -ne $doc) { return @{ Doc = $doc; Read = $true } }
+    return @{ Doc = (ConvertFrom-HostsBytes ([byte[]]@()) $Path); Read = $false }
+}
+
+# The previous version of the file is kept next to it under this name.
+function Get-BackupPath([string]$Path) {
+    return "$Path.chosts.bak"
+}
+
 function Test-SameBytes([byte[]]$A, [byte[]]$B) {
     if ($A.Length -ne $B.Length) { return $false }
     for ($i = 0; $i -lt $A.Length; $i++) {
@@ -237,38 +250,44 @@ function Test-SameBytes([byte[]]$A, [byte[]]$B) {
     return $true
 }
 
-# The bytes to write for one line, without its terminator. A line whose state
-# did not change is returned exactly as it was read; a changed or added entry
-# is its body, with or without a leading "# ", and keeps its carriage return.
+# The bytes of an entry that was added or whose state changed, without its
+# terminator: its body to the end of Raw (carriage return included), with or
+# without a leading "# ".
 function ConvertTo-LineBytes([object]$Line) {
-    if ($Line.Kind -ne 'e') { return ,$Line.Raw }
-    if (-not $Line.Added -and $Line.On -eq $Line.Orig) { return ,$Line.Raw }
-    $end = $Line.Raw.Length
-    if ($Line.HasCr) { $end-- }
-    $out = New-Object 'System.Collections.Generic.List[byte]'
-    if (-not $Line.On) { $out.AddRange([byte[]](35, 32)) }
-    for ($i = $Line.BodyStart; $i -lt $end; $i++) { $out.Add($Line.Raw[$i]) }
-    if ($Line.HasCr) { $out.Add(13) }
-    return ,$out.ToArray()
+    $prefix = 0
+    if (-not $Line.On) { $prefix = 2 }
+    $len = $Line.Raw.Length - $Line.BodyStart
+    $out = [byte[]]::new($prefix + $len)
+    if ($prefix -gt 0) { $out[0] = 35; $out[1] = 32 }
+    [Array]::Copy($Line.Raw, $Line.BodyStart, $out, $prefix, $len)
+    return ,$out
 }
 
-# The whole file: BOM, then every line with its terminator. A loaded line keeps
-# its own ending (its CR is already in Raw), so only the last loaded line of a
-# file without a final LF, and the added lines, take the file's ending.
+# The whole file: BOM, then every line with its terminator. Only an entry that
+# was added or whose state changed is rebuilt; every other line is written as
+# it was read, with no function call: a file can have tens of thousands of
+# lines. A loaded line keeps its own ending (its CR is already in Raw), so only
+# the last loaded line of a file without a final LF, and the added lines, take
+# the file's ending.
 function ConvertTo-HostsBytes([hashtable]$Doc) {
+    $lines = $Doc.Lines
     $lastLoaded = -1
-    for ($i = 0; $i -lt $Doc.Lines.Count; $i++) {
-        if (-not $Doc.Lines[$i].Added) { $lastLoaded = $i }
+    for ($i = $lines.Count - 1; $i -ge 0; $i--) {
+        if (-not $lines[$i].Added) { $lastLoaded = $i; break }
     }
-    $loaded = [byte[]]$Doc.Loaded
+    [byte[]]$loaded = $Doc.Loaded
     $noFinalLf = $loaded.Length -gt 0 -and $loaded[$loaded.Length - 1] -ne 10
-    $out = New-Object 'System.Collections.Generic.List[byte]'
-    $out.AddRange([byte[]]$Doc.Bom)
-    for ($i = 0; $i -lt $Doc.Lines.Count; $i++) {
-        $line = $Doc.Lines[$i]
-        $out.AddRange([byte[]](ConvertTo-LineBytes $line))
-        $ownEnding = -not $line.Added -and -not ($i -eq $lastLoaded -and $noFinalLf -and -not $line.HasCr)
-        if ($ownEnding) { $out.Add(10) } else { $out.AddRange([byte[]]$Doc.Eol) }
+    [byte[]]$bom = $Doc.Bom
+    [byte[]]$eol = $Doc.Eol
+    $out = New-Object IO.MemoryStream
+    $out.Write($bom, 0, $bom.Length)
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        $line = $lines[$i]
+        $raw = $line.Raw
+        if ($line.Kind -eq 'e' -and ($line.Added -or $line.On -ne $line.Orig)) { $raw = ConvertTo-LineBytes $line }
+        $out.Write($raw, 0, $raw.Length)
+        if ($line.Added -or ($i -eq $lastLoaded -and $noFinalLf -and -not $line.HasCr)) { $out.Write($eol, 0, $eol.Length) }
+        else { $out.WriteByte(10) }
     }
     return ,$out.ToArray()
 }
@@ -467,10 +486,12 @@ function Get-Head([string]$Text, [int]$Count) {
     return $Text
 }
 
-# Format-Fit throws on a negative width; a column can be that narrow on a tiny terminal.
+# Text truncated or padded to exactly Width characters. A column can get a
+# negative width on a tiny terminal: it becomes empty instead of throwing.
 function Format-Cell([string]$Text, [int]$Width) {
     if ($Width -lt 0) { $Width = 0 }
-    return Format-Fit $Text $Width 'l'
+    if ($Text.Length -gt $Width) { $Text = $Text.Substring(0, $Width) }
+    return $Text.PadRight($Width)
 }
 
 # The footer, at most Width columns wide. While the filter or the new entry is
@@ -700,7 +721,7 @@ function Get-HelpLines([string]$Backup) {
 # defined in this file. It never throws: every outcome is an exit code.
 #  0 written                        10 file missing, not a file, or a link
 # 11 backup is a link or a folder   12 file or backup in use by another program
-# 13 I/O error after the file was emptied (only the backup holds the old content)
+# 13 I/O error while replacing the content (only the backup holds the old one)
 # 14 file is read-only              15 backup is read-only
 # 16 cannot read the new content, or it is not the content chosts prepared
 # 17 cannot read the file
@@ -735,8 +756,8 @@ try {
     $fs = [IO.FileStream]::new($Hosts, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::Read)
     # Checked again now that it is open. This reads the path again, so it only
     # narrows the race with a link swapped in after the first check; what stops
-    # untrusted users from rearranging the path is the check made before
-    # elevation (D2). Nothing is touched yet.
+    # untrusted users from rearranging the path is the path check made before
+    # elevation (Test-ElevationPath). Nothing is touched yet.
     if ([IO.File]::GetAttributes($Hosts) -band $notFile) { return 10 }
 
     $stage = 'read'
@@ -764,7 +785,8 @@ try {
     }
     # CreateNew refuses a file or folder already there, like set -C, but it
     # follows a dangling link planted between Delete and CreateNew: the path
-    # check before elevation (D2) is what keeps untrusted users out.
+    # check made before elevation (Test-ElevationPath) is what keeps untrusted
+    # users out.
     $bs = [IO.FileStream]::new($Backup, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
     try {
         $bs.Write($old, 0, $old.Length)
@@ -822,11 +844,12 @@ function Get-Sha256Hex([byte[]]$Bytes) {
     finally { $sha.Dispose() }
 }
 
-# The status line message for a failed write (codes of the write procedure).
-function Get-WriteMessage([int]$Code, [string]$Hosts) {
+# The status line message for a failed write: the codes of the write procedure,
+# 21 and 22 from Invoke-Elevated, 23 for an unexpected error (Write-HostsFile).
+# $Backup is the backup path given to the procedure.
+function Get-WriteMessage([int]$Code, [string]$Hosts, [string]$Backup) {
     $file = Remove-ControlChar $Hosts
-    # Split by hand: GetFileName throws on characters that are invalid in a path.
-    $bak = $file.Substring($file.LastIndexOfAny([char[]]'\/') + 1) + '.chosts.bak'
+    $bak = Remove-ControlChar (Get-FileName $Backup)
     switch ($Code) {
         10 { $why = "$file is missing, is not a regular file, or is a link." }
         11 { $why = "$bak is a link or a folder. Remove it and try again." }
@@ -840,6 +863,7 @@ function Get-WriteMessage([int]$Code, [string]$Hosts) {
         20 { $why = 'access was denied.' }
         21 { $why = 'administrator rights could not be requested.' }
         22 { $why = "the result of the write is unknown: check $file." }
+        23 { $why = 'unexpected error.' }
         default { $why = "unknown error (code $Code)." }
     }
     return "write FAILED $($script:Sym.Dash) $why Your changes are still pending."
@@ -900,9 +924,13 @@ function Test-ElevationPath([string]$Path, [string]$Backup) {
         $bak = [IO.Path]::GetFullPath($Backup)
     }
     catch { return "the path $Path is not valid" }
-    # The trusted identities are local ones: on a share they mean nothing.
+    # The trusted identities are local ones: on a share they mean nothing. Only
+    # paths on a drive letter are accepted: the drive type below is known for those.
     $drive = [regex]::Match($file, '^(?:\\\\[?.]\\)?([A-Za-z]):\\')
-    if (-not $drive.Success) { return 'the file is on a network share' }
+    if (-not $drive.Success) {
+        if ($file -match '^\\\\(?:[?.]\\UNC\\|[^?.\\])') { return 'the file is on a network share' }
+        return 'the file is not on a drive letter (volume or device path)'
+    }
     try { $network = ([IO.DriveInfo]::new($drive.Groups[1].Value).DriveType -eq [IO.DriveType]::Network) }
     catch { $network = $true }
     if ($network) { return 'the file is on a network share' }
@@ -1027,24 +1055,28 @@ function Get-FullPath([string]$Path) {
 # tried in this process first; only if it is denied before touching the file,
 # and the path passes Test-ElevationPath, it runs again elevated through
 # $Elevate (Invoke-Elevated, or a fake in the tests).
-# Returns the message and, when the file was written, the document read back.
-# Anything unforeseen becomes a plain failure message: no exception text reaches
-# the screen, and the temp folder is removed all the same.
+# Returns the message and, when the file was written, the document read back
+# (empty if it cannot be read). Anything unforeseen becomes a plain failure
+# message (code 23): no exception text reaches the screen, and the temp folder
+# is removed all the same.
 function Write-HostsFile([hashtable]$Doc, [string]$Backup, [scriptblock]$Elevate) {
     try { return Invoke-HostsWrite $Doc $Backup $Elevate }
-    catch {
-        return @{ Message = "write FAILED $($script:Sym.Dash) unexpected error. Your changes are still pending."; Doc = $null }
-    }
+    catch { return @{ Message = (Get-WriteMessage 23 $Doc.Path $Backup); Doc = $null } }
 }
 
 function Invoke-HostsWrite([hashtable]$Doc, [string]$Backup, [scriptblock]$Elevate) {
-    $n = (Get-View $Doc '').Pending
+    # Counted here rather than with Get-View: the rows are not needed, and on a
+    # large file building them takes a noticeable part of a second.
+    $n = 0
+    foreach ($l in $Doc.Lines) {
+        if ($l.Kind -eq 'e' -and ($l.Added -or $l.On -ne $l.Orig)) { $n++ }
+    }
     if ($n -eq 0) { return @{ Message = 'nothing to write'; Doc = $null } }
     try {
         $hosts = Get-FullPath $Doc.Path
         $bak = Get-FullPath $Backup
     }
-    catch { return @{ Message = (Get-WriteMessage 10 $Doc.Path); Doc = $null } }
+    catch { return @{ Message = (Get-WriteMessage 10 $Doc.Path $Backup); Doc = $null } }
     $disk = $null
     try { $disk = [IO.File]::ReadAllBytes($hosts) } catch { }
     if ($null -eq $disk -or -not (Test-SameBytes $disk $Doc.Loaded)) {
@@ -1073,22 +1105,23 @@ function Invoke-HostsWrite([hashtable]$Doc, [string]$Backup, [scriptblock]$Eleva
             $rc = [int](& $Elevate (New-ElevatedCommand $hosts $bak $temp $sha))
         }
         if ($rc -eq -1) { return @{ Message = 'write cancelled: administrator rights were not granted'; Doc = $null } }
-        if ($rc -ne 0) { return @{ Message = (Get-WriteMessage $rc $Doc.Path); Doc = $null } }
+        if ($rc -ne 0) { return @{ Message = (Get-WriteMessage $rc $Doc.Path $bak); Doc = $null } }
     }
     finally {
         try { if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction Stop } } catch { }
     }
 
-    $loaded = Read-HostsDocument $hosts
-    if ($null -eq $loaded) { return @{ Message = "written, but $($Doc.Path) cannot be read back"; Doc = $null } }
-    $loaded.Path = $Doc.Path
+    # The changes are on disk now: the document is replaced even when the file
+    # cannot be read back, so they are no longer shown as pending.
+    $reload = Get-ReloadedDocument $hosts
+    $reload.Doc.Path = $Doc.Path
+    if (-not $reload.Read) { $msg = "written, but $($Doc.Path) cannot be read back" }
     # The procedure reports what it did; the bytes read back confirm it.
-    if (Test-SameBytes $new $loaded.Loaded) {
-        $name = $bak.Substring($bak.LastIndexOfAny([char[]]'\/') + 1)
-        $msg = "written $n change(s) $($script:Sym.Dash) previous version kept as $name"
+    elseif (Test-SameBytes $new $reload.Doc.Loaded) {
+        $msg = "written $n change(s) $($script:Sym.Dash) previous version kept as $(Get-FileName $bak)"
     }
     else { $msg = "written, but the file on disk does not match: check $($Doc.Path)" }
-    return @{ Message = $msg; Doc = $loaded }
+    return @{ Message = $msg; Doc = $reload.Doc }
 }
 
 # ---------------- TERMINAL ----------------
@@ -1360,18 +1393,11 @@ function Invoke-WriteKey([hashtable]$S) {
 function Invoke-ReloadKey([hashtable]$S) {
     $pending = $S.View.Pending
     if ($pending -gt 0 -and -not (& $S.Confirm "Reload from disk and lose $pending pending change(s)?")) { return }
-    $path = $S.Doc.Path
-    $doc = Read-HostsDocument $path
-    if ($null -eq $doc) {
-        # like bash load_file: the old lines are gone even when the read fails
-        $S.Doc = ConvertFrom-HostsBytes ([byte[]]@()) $path
-        Update-View $S
-        Set-Message $S 'reload FAILED: the file cannot be read'
-        return
-    }
-    $S.Doc = $doc
+    $reload = Get-ReloadedDocument $S.Doc.Path
+    $S.Doc = $reload.Doc
     Update-View $S
-    Set-Message $S 'reloaded from disk'
+    if ($reload.Read) { Set-Message $S 'reloaded from disk' }
+    else { Set-Message $S 'reload FAILED: the file cannot be read' }
 }
 
 # ---------------- START ----------------
@@ -1437,7 +1463,7 @@ function Start-Chosts([string[]]$Arguments) {
     $S = @{
         Doc = $doc; View = $null; Selected = 0; Offset = 0; CurKey = ''; Filter = ''; FilterEdit = $false
         AddText = ''; AddEdit = $false; Msg = ''; MsgTime = [datetime]::MinValue; Prev = @()
-        Backup = "$path.chosts.bak"; Interrupted = $false
+        Backup = (Get-BackupPath $path); Interrupted = $false
         Elevate = { param([string]$Cmd) Invoke-Elevated $Cmd 'runas' }
     }
     # $S is found through dynamic scope: this block only runs from Invoke-KeyCommand,

@@ -203,11 +203,14 @@ same as described above. The differences from the bash version:
   rights, chosts checks the path, as the bash version does for `sudo`. The file
   and every folder above it up to the root of the drive must not be links, and
   each must belong to `SYSTEM`, `Administrators`, `TrustedInstaller` or you.
-  No one else may be able to delete, change the permissions of or take
-  ownership of those folders, create files or folders in the folder of the file,
-  or write the file itself. The backup must not be a link either. A file on a
-  network share is refused. If the check fails, chosts says why and does not
-  ask. A normal `C:\Windows\System32\drivers\etc\hosts` meets all of this.
+  No one else may be able to delete those folders or what they contain, change
+  their permissions or take ownership of them, or create files or folders in
+  the folder of the file. For the file itself, no one else may be able to write
+  it or its attributes, delete it, change its permissions or take ownership of
+  it. The backup must not be a link either. A file on a network share, or on a
+  path without a drive letter, is refused. If the check fails, chosts says why
+  and does not ask. A normal `C:\Windows\System32\drivers\etc\hosts` meets all
+  of this.
 - **Read-only file.** If the hosts file is read-only, chosts refuses with a
   clear message and does not ask for administrator rights. If it is the backup
   that is read-only and your user cannot write the file, the prompt appears
