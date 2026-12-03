@@ -1115,8 +1115,8 @@ function Invoke-HostsWrite([hashtable]$Doc, [string]$Backup, [scriptblock]$Eleva
     # cannot be read back, so they are no longer shown as pending.
     $reload = Get-ReloadedDocument $hosts
     $reload.Doc.Path = $Doc.Path
-    if (-not $reload.Read) { $msg = "written, but $($Doc.Path) cannot be read back" }
     # The procedure reports what it did; the bytes read back confirm it.
+    if (-not $reload.Read) { $msg = "written, but $($Doc.Path) cannot be read back" }
     elseif (Test-SameBytes $new $reload.Doc.Loaded) {
         $msg = "written $n change(s) $($script:Sym.Dash) previous version kept as $(Get-FileName $bak)"
     }
