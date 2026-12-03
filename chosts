@@ -45,10 +45,17 @@ if (( BASH_VERSINFO[0] < 3 || (BASH_VERSINFO[0] == 3 && BASH_VERSINFO[1] < 2) ))
   exit 1
 fi
 
+# Same version as chosts.ps1: keep the two in step.
+CHOSTS_VERSION="1.0.0"
+SELF=${0##*/}
+
 case "${1:-}" in
+  --version)
+    printf '%s\n' "${SELF} ${CHOSTS_VERSION}"
+    exit 0 ;;
   -h|--help)
     printf '%s\n' \
-      "Usage: chosts" \
+      "Usage: ${SELF} [--help | --version]" \
       "" \
       "Interactive switchboard for the hosts file: Space toggles an entry," \
       "w writes the pending changes, ? shows all the keys." \
@@ -606,7 +613,7 @@ show_help() {
   local b=$BOLD r=$RESET
   printf '%s' "${CLR_ALL}${HOME_}"
   printf '%s\n' \
-    "${b} chosts — keys${r}" \
+    "${b} ${SELF} ${CHOSTS_VERSION} — keys${r}" \
     "" \
     "${b} Navigation${r}" \
     "   ↑ ↓  k j        previous / next row" \
