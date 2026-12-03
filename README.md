@@ -49,7 +49,10 @@ sudo install -m 755 chosts /usr/local/bin/chosts
 ```sh
 chosts                                 # edits /etc/hosts
 CHOSTS_FILE=/path/to/hosts chosts      # edits another file
+chosts --version                       # print the version and exit
 ```
+
+The version is also shown at the top of the help screen (`?`).
 
 ### Keys
 
@@ -186,8 +189,9 @@ Group Policy sets the policy (`Get-ExecutionPolicy -List` shows `MachinePolicy`
 or `UserPolicy`), `-ExecutionPolicy Bypass` has no effect and the script must
 be allowed by whoever manages the policy.
 
-The keys, the groups, the system entries and the way entries are added are the
-same as described above. The differences from the bash version:
+The keys, the groups, the system entries, the way entries are added and
+`--version` are the same as described above. The differences from the bash
+version:
 
 - **File.** By default it edits `%SystemRoot%\System32\drivers\etc\hosts`. To
   edit another file, for example a copy to try the tool on, set the variable

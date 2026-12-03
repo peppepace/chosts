@@ -8,6 +8,11 @@
 # This file must stay pure ASCII: Windows PowerShell 5.1 reads scripts without
 # a BOM as ANSI, so non-ASCII symbols are built from code points below.
 
+# Same version as the bash script: keep the two in step.
+$script:ChostsVersion = '1.0.0'
+# The name of this file, so that a renamed copy reports its own name.
+$script:Self = [IO.Path]::GetFileName($PSCommandPath)
+
 $script:Sym = @{
     Group   = [string][char]0x25BE
     KeyUp   = [string][char]0x2191
@@ -693,7 +698,7 @@ function Get-HelpLines([string]$Backup) {
     $up = $script:Sym.KeyUp
     $down = $script:Sym.KeyDown
     return @(
-        "$b chosts $($script:Sym.Dash) keys$r",
+        "$b $($script:Self) $($script:ChostsVersion) $($script:Sym.Dash) keys$r",
         '',
         "$b Navigation$r",
         "   $up $down  k j        previous / next row",
@@ -1427,9 +1432,10 @@ function Resolve-HostsPath([string]$EnvValue, [string]$SystemRoot) {
 function Get-StartupError([string[]]$Arguments, [string]$Path, [bool]$Interactive) {
     $first = ''
     if ($Arguments.Count -gt 0) { $first = [string]$Arguments[0] }
+    if ($first -ceq '--version') { return @{ Code = 0; Text = "$($script:Self) $($script:ChostsVersion)" } }
     if ($first -ceq '-h' -or $first -ceq '--help') {
         $usage = @(
-            'Usage: chosts.ps1', '',
+            "Usage: $($script:Self) [--help | --version]", '',
             'Interactive switchboard for the hosts file: Space toggles an entry,',
             'w writes the pending changes, ? shows all the keys.', '',
             'Environment:',
